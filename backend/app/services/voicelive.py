@@ -298,6 +298,9 @@ def build_instructions(agent: dict, ctx: dict, kb_index, tools: list[dict], dire
              f"time {ctx.get('current_time')}.\n- This is an {direction} call."]
     if direction == "outbound":
         parts.append("- You placed this call. If someone answers with 'hello', greet them and say why you are calling.")
+        opener = fill(agent.get("first_message") or "", ctx).strip()
+        if opener:
+            parts.append(f"- Your opening line (use it once, as your first reply, if they speak before you): \"{opener}\"")
     screening = fill(agent.get("screening_message") or "", ctx).strip()
     if screening:
         parts.append("# Call screening\n- If an automated call screener (iPhone / Android / Google Assistant) asks "
@@ -631,8 +634,20 @@ class CallSession:
         if (self.agent.get("start_speaker") or "agent") == "user":
             log.info("[%s] waiting for the caller to speak first", self.tag)
             return
-        if self.speech_at or self.vm_handled:
-            return                         # caller already talking (or voicemail) - let VAD drive
+        # The caller may have spoken during the pause above (on outbound calls the callee usually says "hello"
+        # as soon as they pick up). Voice Live then answers on its own, so a second, scripted greeting here would
+        # make the agent greet twice or talk over itself.
+        if self.vm_handled:
+            return
+        if self.speech_at or self.n["start"] or self.responding or self.last_resp:
+            # wait for Voice Live's own reply; greet only if it never comes (e.g. the "speech" was line noise)
+            for _ in range(int(REPLY_WAIT_S * 10) + 10):
+                if self.responding or self.last_resp or self.done.is_set() or self.vm_handled:
+                    log.info("[%s] caller spoke first - skipping the scripted greeting", self.tag)
+                    return
+                await asyncio.sleep(0.1)
+            if self.speech_at:
+                return                     # still talking - VAD will drive the reply
         msg = fill(self.agent.get("first_message") or "", self.p.ctx).strip()
         log.info("[%s] greeting requested (%.1fs after connect)", self.tag, time.time() - self.t0)
         if msg:
