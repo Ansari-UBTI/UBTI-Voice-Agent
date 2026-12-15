@@ -725,6 +725,18 @@ class CallSession:
     async def on_voicemail(self, source: str):
         if self.vm_handled or self.direction != "outbound":
             return
+        if source != "agent":
+            # Carrier answering-machine detection (Vobiz/Twilio) guesses from the first second or two of audio and
+            # often marks a real person ("Hello?" + pause) as a machine - acting on it read the voicemail message to
+            # live patients and hung up. Treat it as a hint only: the model hears the audio and calls
+            # voicemail_detected itself if it really is a recorded greeting.
+            log.info("[%s] carrier says answering machine (%s) - left to the agent to confirm", self.tag, source)
+            await self.save_turn("system", f"[{source} guessed answering machine - agent keeps listening]")
+            await self.vl_send({"type": "conversation.item.create", "item": {
+                "type": "message", "role": "system", "content": [{"type": "input_text", "text":
+                    "The phone network guesses this may be a voicemail. Only if you hear a recorded greeting or a "
+                    "beep, call voicemail_detected. If a person is talking, ignore this and continue normally."}]}})
+            return
         self.vm_handled = True
         self.in_voicemail = True
         log.info("[%s] voicemail detected (%s)", self.tag, source)
