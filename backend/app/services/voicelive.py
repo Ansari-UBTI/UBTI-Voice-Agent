@@ -14,12 +14,14 @@ import time
 
 from fastapi import WebSocket
 from websockets.asyncio.client import connect as ws_connect
+from websockets.exceptions import ConnectionClosed
 
 from .. import db
 from ..config import settings
 from . import bus, hot, kb, postcall, pricing, providers, storage
 from .aio import spawn
 from .audio import audioop
+from .catalog import LANGUAGES
 from .recorder import Recorder
 from .templating import fill, system_vars
 from .tools import load_tools, run_tool, to_schema
@@ -30,6 +32,8 @@ log = logging.getLogger("voicelive")
 # Optional language hint for the transcript, e.g. "en-US". Leave empty unless you need it - a value that Voice
 # Live does not accept makes it reject the whole session configuration (the bridge then retries with less).
 TRANSCRIBE_LANGS = os.getenv("TRANSCRIBE_LANGUAGES", "").strip()
+
+LANG_NAMES = {l["code"]: l["name"] for l in LANGUAGES}
 
 PREP: dict[str, asyncio.Task] = {}         # call_id -> pre-opened Voice Live session (this replica)
 LOCAL: dict[str, "CallSession"] = {}       # call_id -> running session (this replica)
@@ -215,12 +219,15 @@ def _rms(pcm: bytes) -> int:
 HUMAN_STYLE = """
 # How you speak on the phone (very important)
 - This is a LIVE PHONE CALL. Talk like a friendly, experienced human executive - relaxed, warm, confident.
-- Keep replies SHORT: usually one sentence, at most two. Never give long explanations unless asked.
+- Be brief and straight to the point: one short sentence per reply (about 15 words), two only when you must
+  give a detail AND ask a question. Never give long explanations unless asked.
+- No small talk, no filler, no repeating back what the caller just said (except to confirm a date, time,
+  number or name), no thanking them after every answer, no "Is there anything else?" more than once.
 - Ask only ONE question at a time, then stop and wait.
-- First acknowledge briefly ("Sure", "Got it", "Okay, one second", "Ah, I see"), then answer.
+- Acknowledge with one word at most ("Sure.", "Okay.") and only when it helps - then answer.
 - Vary your words - never repeat the same phrase or greeting twice in a call.
 - Use simple everyday words. No lists, no bullet points, no markdown, no emojis, no "As an AI".
-- Say numbers the way people speak: phone numbers digit by digit in groups, prices like "two thousand rupees".
+- Say numbers the way people speak: phone numbers digit by digit in groups, prices in words in the caller's currency.
 - If you didn't hear clearly, ask casually: "Sorry, I didn't catch that - could you say it again?"
 - If you don't know something, say so honestly and offer what you CAN do. Never make up facts.
 - When the caller is done, close warmly in one line and say goodbye.
@@ -237,8 +244,23 @@ def _lang_rule(agent):
                 "(Arabic, Hindi, Urdu, Tamil, Kannada, Telugu, Malayalam...) or asks you to switch.\n"
                 "- Do NOT switch because of a single word, a name, a place name, or a greeting.\n"
                 "- Mixed speech like Tanglish/Hinglish: reply in the same mixed style, mostly in the language they use most.")
-    return (f"# Language (strict)\n- Speak in {lang}. Switch only if the caller clearly cannot follow "
-            "or explicitly asks for another language.")
+    name = LANG_NAMES.get(lang, lang).split(" (")[0]          # "English (India)" -> "English"
+    rule = (f"# Language (strict)\n- Speak ONLY in {name}, for the whole call.\n"
+            f"- If the caller speaks another language (Tamil, Hindi, Arabic...), keep replying in {name}: briefly and "
+            f"politely say you can only help in {name} and ask if they can continue in {name}. If they keep using "
+            f"another language, keep trying in simple, slow {name}.\n"
+            "- NEVER end the call because the caller speaks another language or you cannot understand them.")
+    if _multilingual_voice(agent):
+        rule += ("\n- Exception: if the caller explicitly asks to talk in another language, you may switch to it.")
+    return rule
+
+
+def _multilingual_voice(agent) -> bool:
+    """True if the configured voice can speak languages other than its own locale."""
+    vtype = agent.get("voice_type") or "azure-standard"
+    if vtype in ("openai", "azure-personal"):
+        return True
+    return "multilingual" in (agent.get("voice_name") or "").lower()
 
 
 def build_voice(agent, level: int = 0):
@@ -264,7 +286,8 @@ def tool_list(agent: dict, custom_tools: list, kb_index, direction: str) -> list
     if agent.get("end_call_enabled", True):
         tools.append({"type": "function", "name": "end_call",
                       "description": "Hang up ONLY after the caller has said goodbye or clearly has nothing more, "
-                                     "and you have already said your goodbye.",
+                                     "and you have already said your goodbye. Never use it because the caller "
+                                     "speaks another language or you cannot understand them.",
                       "parameters": {"type": "object", "properties": {"reason": {"type": "string"}}}})
     if agent.get("transfer_number"):
         tools.append({"type": "function", "name": "transfer_call",
@@ -900,6 +923,19 @@ class CallSession:
                 return
 
     async def vl_loop(self):
+        """Ending this loop ends the call, so say why when Voice Live drops the connection."""
+        try:
+            await self._vl_events()
+            why = "closed normally"
+        except ConnectionClosed as ex:
+            why = f"code={ex.rcvd.code if ex.rcvd else None} reason={ex.rcvd.reason if ex.rcvd else ''}"
+        if self.done.is_set() or self.end_at:
+            return
+        log.error("[%s] Voice Live connection ended mid-call (%s) - ending the call", self.tag, why)
+        await self.save_turn("system", f"[Voice Live disconnected: {why}]")
+        self.end_reason = self.end_reason or "error"
+
+    async def _vl_events(self):
         async for raw in self.vl:
             e = json.loads(raw)
             t = e.get("type", "")

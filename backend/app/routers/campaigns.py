@@ -1,14 +1,16 @@
 """Batch calls. The dialing itself is done by services/scheduler.py (database-driven, restart-safe)."""
+import asyncio
 import json
 import re
 from typing import Any, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile
 from pydantic import BaseModel
 
 from .. import db
 from ..security import current_user, member
-from ..services.templating import clean_vars
+from ..services.contacts import normalize_phone, report_xlsx, template_xlsx, xlsx_to_csv
+from ..services.templating import clean_vars, names, system_vars
 from ..services.versions import jload
 
 router = APIRouter(prefix="/api/campaigns", tags=["batch calls"])
@@ -34,6 +36,7 @@ class CampaignIn(BaseModel):
     max_attempts: int = 2
     retry_delay_min: int = 60
     start_now: bool = False
+    country: Optional[str] = None           # adds this country's code to numbers written without one
 
 
 @router.get("")
@@ -57,10 +60,17 @@ def create(b: CampaignIn, u=Depends(member)):
     for v in (b.window_start, b.window_end):
         if v and not HM.match(v):
             raise HTTPException(400, "Calling window times must look like 09:30")
-    contacts, seen = [], set()
+    country = b.country
+    if country is None:
+        t = db.one("SELECT country FROM tenants WHERE id = ?", u["tenant_id"])
+        country = (t or {}).get("country")
+    contacts, seen, skipped = [], set(), 0
     for ct in b.contacts[:10000]:
-        phone = "+" + re.sub(r"\D", "", ct.phone)
-        if len(phone) < 8 or phone in seen:
+        phone = normalize_phone(ct.phone, country)
+        if not phone:
+            skipped += 1
+            continue
+        if phone in seen:
             continue
         seen.add(phone)
         contacts.append((phone, (ct.name or "")[:200] or None, clean_vars(ct.variables)))
@@ -79,7 +89,44 @@ def create(b: CampaignIn, u=Depends(member)):
                                           "attempts": 0, "variables_json": json.dumps(variables)}
                                          for phone, name, variables in contacts])
     db.audit(u["tenant_id"], u["id"], "campaign.create", b.name)
-    return c
+    return {**c, "skipped": skipped}
+
+
+@router.post("/parse")
+async def parse_file(file: UploadFile = File(...), u=Depends(member)):
+    """Excel (.xlsx) -> CSV text, which the batch form shows and maps like a pasted CSV."""
+    if not (file.filename or "").lower().endswith((".xlsx", ".xlsm")):
+        raise HTTPException(400, "Upload an .xlsx file (old .xls: open it in Excel and save as .xlsx)")
+    data = await file.read(10 * 1024 * 1024 + 1)
+    if len(data) > 10 * 1024 * 1024:
+        raise HTTPException(400, "The file is larger than 10 MB")
+    try:
+        return {"csv": await asyncio.to_thread(xlsx_to_csv, data)}
+    except Exception:
+        raise HTTPException(400, "Could not read this Excel file")
+
+
+@router.get("/template")
+def template(agent_id: Optional[str] = None, country: Optional[str] = None, u=Depends(current_user)):
+    """Excel template with the columns the agent uses as {{variables}}."""
+    columns, defaults, name = [], {}, "contacts"
+    if agent_id:
+        a = db.one("SELECT name, system_prompt, first_message, voicemail_message, screening_message, variables_json "
+                   "FROM agents WHERE id = ? AND tenant_id = ?", agent_id, u["tenant_id"])
+        if not a:
+            raise HTTPException(404, "Agent not found")
+        builtin = set(system_vars({})) | {"customer_name"}
+        text = " ".join(str(a.get(k) or "") for k in ("system_prompt", "first_message", "voicemail_message",
+                                                      "screening_message"))
+        columns = [v for v in names(text) if v not in builtin]
+        defaults = jload(a.get("variables_json"), {})
+        name = re.sub(r"[^A-Za-z0-9]+", "-", a.get("name") or "agent").strip("-").lower() or "agent"
+    if not country:
+        t = db.one("SELECT country FROM tenants WHERE id = ?", u["tenant_id"])
+        country = (t or {}).get("country")
+    data = template_xlsx(columns, defaults, country)
+    return Response(data, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": f'attachment; filename="batch-template-{name}.xlsx"'})
 
 
 def _get(cid, u):
@@ -99,6 +146,27 @@ def detail(cid: str, u=Depends(current_user)):
         r["variables"] = jload(r.pop("variables_json", None), {})
     c["contacts"] = rows
     return c
+
+
+@router.get("/{cid}/report")
+def report(cid: str, u=Depends(current_user)):
+    """Excel report: summary, contacts to follow up (not reached / goal not achieved), every contact's result."""
+    c = _get(cid, u)
+    a = db.one("SELECT name, analysis_fields_json, published_json FROM agents WHERE id = ?", c["agent_id"]) or {}
+    pub = jload(a.get("published_json"), {}) or {}
+    fields = jload(pub.get("analysis_fields_json") or a.get("analysis_fields_json"), [])
+    rows = db.query("""SELECT cc.phone, cc.name, cc.status, cc.attempts, cc.last_error, cc.variables_json,
+                              cl.started_at, cl.duration_sec, cl.status AS call_status, cl.ended_reason,
+                              cl.in_voicemail, cl.outcome, cl.summary, cl.sentiment, cl.call_successful,
+                              cl.analysis_json
+                       FROM campaign_contacts cc LEFT JOIN calls cl ON cl.id = cc.call_id
+                       WHERE cc.campaign_id = ? ORDER BY cc.name, cc.phone""", cid)
+    totals = db.one("SELECT COUNT(*) AS calls, SUM(cost_usd) AS cost FROM calls WHERE campaign_id = ?", cid) or {}
+    t = db.one("SELECT timezone FROM tenants WHERE id = ?", u["tenant_id"]) or {}
+    data = report_xlsx({**c, "agent_name": a.get("name")}, rows, fields, totals, c.get("timezone") or t.get("timezone"))
+    fname = re.sub(r"[^A-Za-z0-9]+", "-", c.get("name") or "batch").strip("-").lower() or "batch"
+    return Response(data, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": f'attachment; filename="{fname}-report.xlsx"'})
 
 
 @router.post("/{cid}/start")
