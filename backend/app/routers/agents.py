@@ -1,4 +1,5 @@
 import json
+from collections import Counter
 from typing import Any, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -127,9 +128,12 @@ def meta(u=Depends(current_user)):
 
 @router.get("")
 def list_agents(u=Depends(current_user)):
-    rows = db.query("""SELECT a.*, (SELECT COUNT(*) FROM calls c WHERE c.agent_id = a.id) AS total_calls,
-                       (SELECT COUNT(*) FROM phone_numbers p WHERE p.agent_id = a.id) AS numbers
-                       FROM agents a WHERE a.tenant_id = ? ORDER BY a.updated_at DESC""", u["tenant_id"])
+    rows = db.find("agents", tenant_id=u["tenant_id"], order="-updated_at")
+    per_number = Counter(p.get("agent_id") for p in db.find("phone_numbers", tenant_id=u["tenant_id"],
+                                                            fields=["agent_id"]))
+    for r in rows:
+        r["total_calls"] = db.count("calls", tenant_id=u["tenant_id"], agent_id=r["id"])
+        r["numbers"] = per_number.get(r["id"], 0)
     return [_out(r) for r in rows]
 
 
@@ -153,7 +157,7 @@ def create_agent(b: AgentIn, template: Optional[str] = None, u=Depends(member)):
 
 @router.get("/{agent_id}")
 def get_agent(agent_id: str, u=Depends(current_user)):
-    a = db.one("SELECT * FROM agents WHERE id = ? AND tenant_id = ?", agent_id, u["tenant_id"])
+    a = db.get("agents", agent_id, u["tenant_id"])
     if not a:
         raise HTTPException(404, "Agent not found")
     return _out(a)
@@ -173,9 +177,10 @@ def update_agent(agent_id: str, b: AgentIn, u=Depends(member)):
 
 
 def _publish(agent_id: str, u: dict, note: str | None) -> int:
-    a = db.one("SELECT * FROM agents WHERE id = ? AND tenant_id = ?", agent_id, u["tenant_id"])
+    a = db.get("agents", agent_id, u["tenant_id"])
     cfg = snapshot(a, load_tools(agent_id))
-    v = (db.scalar("SELECT MAX(version) FROM agent_versions WHERE agent_id = ?", agent_id) or 0) + 1
+    v = max([r.get("version") or 0 for r in db.find("agent_versions", agent_id=agent_id, fields=["version"])],
+            default=0) + 1
     payload = json.dumps(cfg, default=str)
     db.insert("agent_versions", {"tenant_id": u["tenant_id"], "agent_id": agent_id, "version": v,
                                  "config_json": payload, "note": (note or "")[:500], "created_by": u["id"],
@@ -196,15 +201,17 @@ def publish(agent_id: str, b: PublishIn, u=Depends(member)):
 @router.get("/{agent_id}/versions")
 def versions(agent_id: str, u=Depends(current_user)):
     get_agent(agent_id, u)
-    return db.query("""SELECT v.id, v.version, v.note, v.created_at, us.name AS created_by_name
-                       FROM agent_versions v LEFT JOIN users us ON us.id = v.created_by
-                       WHERE v.agent_id = ? ORDER BY v.version DESC""", agent_id)
+    rows = db.find("agent_versions", agent_id=agent_id, order="-version",
+                   fields=["version", "note", "created_at", "created_by"])
+    who = db.names("users", [r.get("created_by") for r in rows])
+    return [{"id": r["id"], "version": r.get("version"), "note": r.get("note"), "created_at": r.get("created_at"),
+             "created_by_name": who.get(r.get("created_by"))} for r in rows]
 
 
 @router.get("/{agent_id}/versions/{version}")
 def version_detail(agent_id: str, version: int, u=Depends(current_user)):
     get_agent(agent_id, u)
-    v = db.one("SELECT * FROM agent_versions WHERE agent_id = ? AND version = ?", agent_id, version)
+    v = db.first("agent_versions", agent_id=agent_id, version=version)
     if not v:
         raise HTTPException(404)
     v["config"] = jload(v.pop("config_json"), {})
@@ -215,14 +222,14 @@ def version_detail(agent_id: str, version: int, u=Depends(current_user)):
 def restore(agent_id: str, version: int, publish_now: bool = False, u=Depends(member)):
     """Copy an old version into the draft (and optionally publish it = rollback)."""
     get_agent(agent_id, u)
-    v = db.one("SELECT config_json FROM agent_versions WHERE agent_id = ? AND version = ?", agent_id, version)
+    v = db.first("agent_versions", agent_id=agent_id, version=version)
     if not v:
         raise HTTPException(404)
     cfg = jload(v["config_json"], {})
     db.update("agents", agent_id, {**{k: cfg.get(k) for k in CONFIG_FIELDS if k in cfg}, "updated_at": db.now()},
               u["tenant_id"])
     # restore the functions of that version too
-    db.execute("DELETE FROM agent_tools WHERE agent_id = ? AND tenant_id = ?", agent_id, u["tenant_id"])
+    db.delete_where("agent_tools", agent_id=agent_id, tenant_id=u["tenant_id"])
     for t in cfg.get("tools") or []:
         db.insert("agent_tools", {"tenant_id": u["tenant_id"], "agent_id": agent_id, "name": t["name"],
                                   "description": t.get("description"), "method": t.get("method"), "url": t.get("url"),
@@ -240,7 +247,7 @@ def restore(agent_id: str, version: int, publish_now: bool = False, u=Depends(me
 
 @router.post("/{agent_id}/duplicate")
 def duplicate(agent_id: str, u=Depends(member)):
-    a = db.one("SELECT * FROM agents WHERE id = ? AND tenant_id = ?", agent_id, u["tenant_id"])
+    a = db.get("agents", agent_id, u["tenant_id"])
     if not a:
         raise HTTPException(404)
     for k in ("id", "published_json", "published_version", "published_at"):
@@ -257,10 +264,10 @@ def duplicate(agent_id: str, u=Depends(member)):
 @router.delete("/{agent_id}")
 def delete_agent(agent_id: str, u=Depends(member)):
     get_agent(agent_id, u)
-    db.execute("UPDATE phone_numbers SET agent_id = NULL WHERE agent_id = ? AND tenant_id = ?", agent_id, u["tenant_id"])
-    db.execute("DELETE FROM agent_tools WHERE agent_id = ? AND tenant_id = ?", agent_id, u["tenant_id"])
-    db.execute("DELETE FROM agent_versions WHERE agent_id = ? AND tenant_id = ?", agent_id, u["tenant_id"])
-    db.execute("DELETE FROM agents WHERE id = ? AND tenant_id = ?", agent_id, u["tenant_id"])
+    db.update_where("phone_numbers", {"agent_id": None}, agent_id=agent_id, tenant_id=u["tenant_id"])
+    db.delete_where("agent_tools", agent_id=agent_id, tenant_id=u["tenant_id"])
+    db.delete_where("agent_versions", agent_id=agent_id, tenant_id=u["tenant_id"])
+    db.delete("agents", agent_id, u["tenant_id"])
     hot.drop_agent(agent_id)
     hot.numbers_changed()
     db.audit(u["tenant_id"], u["id"], "agent.delete", agent_id)

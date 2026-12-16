@@ -40,38 +40,50 @@ def in_window(c: dict, tz_default: str | None) -> bool:
 
 def _resolve_finished_contacts():
     """Contacts whose call has ended: done, retry later, or failed."""
-    rows = db.query("""SELECT cc.id, cc.campaign_id, cc.attempts, c.status AS call_status, c.in_voicemail,
-                              c.ended_reason, cp.max_attempts, cp.retry_delay_min
-                       FROM campaign_contacts cc JOIN calls c ON c.id = cc.call_id
-                       JOIN campaigns cp ON cp.id = cc.campaign_id
-                       WHERE cc.status = 'calling' AND c.status IN ('completed','failed','no-answer','busy','canceled')
-                         AND (c.status <> 'completed' OR c.ended_at IS NOT NULL)""")
-    for r in rows:
-        reached = r["call_status"] == "completed" and not r["in_voicemail"] and r["ended_reason"] not in ("ivr",)
+    calling = db.find("campaign_contacts", status="calling", fields=["campaign_id", "attempts", "call_id"])
+    if not calling:
+        return
+    calls = db.get_many("calls", [r.get("call_id") for r in calling],
+                        ["status", "in_voicemail", "ended_reason", "ended_at"])
+    camps = db.get_many("campaigns", [r.get("campaign_id") for r in calling], ["max_attempts", "retry_delay_min"])
+    for r in calling:
+        c, cp = calls.get(r.get("call_id")), camps.get(r.get("campaign_id")) or {}
+        if not c or c.get("status") not in DONE or (c["status"] == "completed" and not c.get("ended_at")):
+            continue
+        reached = c["status"] == "completed" and not c.get("in_voicemail") and c.get("ended_reason") not in ("ivr",)
         if reached:
-            db.execute("UPDATE campaign_contacts SET status = 'done' WHERE id = ?", r["id"])
-        elif (r["attempts"] or 0) < (r["max_attempts"] or 1):
-            nxt = db.now() + datetime.timedelta(minutes=r["retry_delay_min"] or 60)
-            db.execute("UPDATE campaign_contacts SET status = 'retry', next_attempt_at = ?, last_error = ? WHERE id = ?",
-                       nxt, r["ended_reason"] or r["call_status"], r["id"])
+            db.update("campaign_contacts", r["id"], {"status": "done"})
+        elif (r.get("attempts") or 0) < (cp.get("max_attempts") or 1):
+            nxt = db.now() + datetime.timedelta(minutes=cp.get("retry_delay_min") or 60)
+            db.update("campaign_contacts", r["id"], {"status": "retry", "next_attempt_at": nxt,
+                                                      "last_error": c.get("ended_reason") or c["status"]})
         else:
-            db.execute("UPDATE campaign_contacts SET status = 'failed', last_error = ? WHERE id = ?",
-                       r["ended_reason"] or r["call_status"], r["id"])
+            db.update("campaign_contacts", r["id"], {"status": "failed",
+                                                      "last_error": c.get("ended_reason") or c["status"]})
 
 
 def _refresh_counts(cid: str):
-    db.execute("""UPDATE campaigns SET
-                    completed = (SELECT COUNT(*) FROM campaign_contacts WHERE campaign_id = ? AND status = 'done'),
-                    failed = (SELECT COUNT(*) FROM campaign_contacts WHERE campaign_id = ? AND status = 'failed')
-                  WHERE id = ?""", cid, cid, cid)
+    db.update("campaigns", cid, {"completed": db.count("campaign_contacts", campaign_id=cid, status="done"),
+                                 "failed": db.count("campaign_contacts", campaign_id=cid, status="failed")})
 
 
 def _claim(cid: str, n: int) -> list[dict]:
-    return db.query(f"""UPDATE TOP ({int(n)}) campaign_contacts
-                        SET status = 'calling', attempts = ISNULL(attempts, 0) + 1, last_attempt_at = SYSUTCDATETIME()
-                        OUTPUT inserted.*
-                        WHERE campaign_id = ? AND status IN ('pending', 'retry')
-                          AND (next_attempt_at IS NULL OR next_attempt_at <= SYSUTCDATETIME())""", cid)
+    """Up to n contacts due for a call, each switched to 'calling' atomically (safe with several replicas)."""
+    now = db.now()
+    due = db.find("campaign_contacts", campaign_id=cid, status="pending", limit=n)
+    if len(due) < n:
+        due += db.find("campaign_contacts", ("next_attempt_at", "<=", now), campaign_id=cid, status="retry",
+                       limit=n - len(due))
+    if len(due) < n:
+        due += db.find("campaign_contacts", campaign_id=cid, status="retry", next_attempt_at=None, limit=n - len(due))
+    out = []
+    for ct in due:
+        row = db.update_if("campaign_contacts", ct["id"],
+                           {"status": "calling", "attempts": lambda cur: (cur.get("attempts") or 0) + 1,
+                            "last_attempt_at": now}, "status", ("pending", "retry"))
+        if row:
+            out.append(row)
+    return out
 
 
 async def _dial(c: dict, num: dict, agent: dict, ct: dict):
@@ -79,12 +91,13 @@ async def _dial(c: dict, num: dict, agent: dict, ct: dict):
     if ct.get("name"):
         variables.setdefault("customer_name", ct["name"])
         variables.setdefault("name", ct["name"])
-    call = {"id": db.new_id(), "tenant_id": c["tenant_id"], "agent_id": c["agent_id"], "phone_number_id": num["id"],
+    call = {"tenant_id": c["tenant_id"], "agent_id": c["agent_id"], "phone_number_id": num["id"],
             "provider": num["provider"], "direction": "outbound", "from_number": num["number"],
             "to_number": ct["phone"], "status": "dialing", "campaign_id": c["id"], "started_at": db.now(),
             "variables_json": json.dumps(variables), "agent_version": agent.get("version")}
+    call["id"] = db.make_id("calls", call)
     await asyncio.to_thread(db.insert, "calls", call)
-    await asyncio.to_thread(db.execute, "UPDATE campaign_contacts SET call_id = ? WHERE id = ?", call["id"], ct["id"])
+    await asyncio.to_thread(db.update, "campaign_contacts", ct["id"], {"call_id": call["id"]})
     await bus.live_add(c["tenant_id"], call["id"], {"direction": "outbound", "to": ct["phone"], "status": "dialing",
                                                      "agent": agent.get("name"), "campaign": c["name"]})
     try:
@@ -92,7 +105,7 @@ async def _dial(c: dict, num: dict, agent: dict, ct: dict):
         if pid:
             await asyncio.to_thread(db.update, "calls", call["id"], {"provider_call_id": pid})
     except Exception as e:
-        log.warning("[%s] dial %s failed: %s", c["id"][:8], ct["phone"], e)
+        log.warning("[%s] dial %s failed: %s", c["id"], ct["phone"], e)
         await asyncio.to_thread(db.update, "calls", call["id"], {"status": "failed", "error": str(e)[:400],
                                                                   "ended_at": db.now(), "ended_reason": "dial_error"})
         await bus.live_remove(c["tenant_id"], call["id"])
@@ -100,15 +113,13 @@ async def _dial(c: dict, num: dict, agent: dict, ct: dict):
 
 async def run_campaigns():
     await asyncio.to_thread(_resolve_finished_contacts)
-    camps = await asyncio.to_thread(db.query, "SELECT * FROM campaigns WHERE status = 'running'")
+    camps = await asyncio.to_thread(db.find, "campaigns", status="running")
     for c in camps:
         try:
             await asyncio.to_thread(_refresh_counts, c["id"])
-            left = await asyncio.to_thread(db.one, """SELECT
-                    SUM(CASE WHEN status IN ('pending','retry') THEN 1 ELSE 0 END) AS waiting,
-                    SUM(CASE WHEN status = 'calling' THEN 1 ELSE 0 END) AS calling
-                    FROM campaign_contacts WHERE campaign_id = ?""", c["id"])
-            waiting, calling = (left or {}).get("waiting") or 0, (left or {}).get("calling") or 0
+            waiting = await asyncio.to_thread(db.count, "campaign_contacts", campaign_id=c["id"],
+                                              status=["pending", "retry"])
+            calling = await asyncio.to_thread(db.count, "campaign_contacts", campaign_id=c["id"], status="calling")
             if not waiting and not calling:
                 await asyncio.to_thread(db.update, "campaigns", c["id"], {"status": "completed",
                                                                            "finished_at": db.now()})
@@ -120,7 +131,7 @@ async def run_campaigns():
             num = next((n for n in await hot.numbers() if n["id"] == c["phone_number_id"]), None)
             if not agent or not num or agent.get("status") != "active":
                 await asyncio.to_thread(db.update, "campaigns", c["id"], {"status": "paused"})
-                log.warning("campaign %s paused: agent inactive or number missing", c["id"][:8])
+                log.warning("campaign %s paused: agent inactive or number missing", c["id"])
                 continue
             if await hot.capacity_error(c["tenant_id"]):
                 continue
@@ -131,29 +142,35 @@ async def run_campaigns():
             for ct in await asyncio.to_thread(_claim, c["id"], free):
                 asyncio.create_task(_dial(c, num, agent, ct))
         except Exception:
-            log.exception("campaign %s tick failed", c["id"][:8])
+            log.exception("campaign %s tick failed", c["id"])
 
 
 def _stuck_calls() -> list[dict]:
     """Carrier never reported back: dialing for 5+ minutes -> no answer."""
     cutoff = db.now() - datetime.timedelta(minutes=5)
-    return db.query("UPDATE calls SET status = 'no-answer', ended_at = SYSUTCDATETIME(), ended_reason = 'no_answer' "
-                    "OUTPUT inserted.id, inserted.tenant_id WHERE status = 'dialing' AND started_at < ?", cutoff)
+    out = []
+    for c in db.find("calls", ("started_at", "<", cutoff), status="dialing", fields=["tenant_id"]):
+        row = db.update_if("calls", c["id"], {"status": "no-answer", "ended_at": db.now(), "ended_reason": "no_answer"},
+                           "status", "dialing")
+        if row:
+            out.append({"id": c["id"], "tenant_id": row.get("tenant_id")})
+    return out
 
 
 def _retention():
-    for t in db.query("SELECT id, retention_days FROM tenants WHERE retention_days > 0"):
+    for t in db.find("tenants", ("retention_days", ">", 0), fields=["retention_days"]):
         cutoff = db.now() - datetime.timedelta(days=int(t["retention_days"]))
-        old = db.query("SELECT TOP 500 id, recording_path FROM calls WHERE tenant_id = ? AND started_at < ? "
-                       "AND status NOT IN ('in-progress', 'dialing')", t["id"], cutoff)
+        old = [c for c in db.find("calls", ("started_at", "<", cutoff), tenant_id=t["id"], order="started_at",
+                                  limit=500, fields=["recording_path", "status"])
+               if c.get("status") not in ("in-progress", "dialing")]
         for c in old:
             if c.get("recording_path"):
                 storage.delete(c["recording_path"])
-            db.execute("DELETE FROM call_transcripts WHERE call_id = ?", c["id"])
-            db.execute("UPDATE campaign_contacts SET call_id = NULL WHERE call_id = ?", c["id"])
-            db.execute("DELETE FROM calls WHERE id = ?", c["id"])
+            db.delete_where("call_transcripts", call_id=c["id"])
+            db.update_where("campaign_contacts", {"call_id": None}, call_id=c["id"])
+            db.delete("calls", c["id"])
         if old:
-            log.info("retention: deleted %d calls of tenant %s", len(old), t["id"][:8])
+            log.info("retention: deleted %d calls of tenant %s", len(old), t["id"])
 
 
 async def loop():

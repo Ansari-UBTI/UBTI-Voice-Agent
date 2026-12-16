@@ -41,28 +41,31 @@ class CampaignIn(BaseModel):
 
 @router.get("")
 def list_campaigns(u=Depends(current_user)):
-    return db.query("""SELECT c.*, a.name AS agent_name, p.number AS from_number,
-                       (SELECT COUNT(*) FROM campaign_contacts x WHERE x.campaign_id = c.id AND x.status = 'calling') AS calling,
-                       (SELECT COUNT(*) FROM campaign_contacts x WHERE x.campaign_id = c.id AND x.status = 'retry') AS retrying
-                       FROM campaigns c
-                       LEFT JOIN agents a ON a.id = c.agent_id LEFT JOIN phone_numbers p ON p.id = c.phone_number_id
-                       WHERE c.tenant_id = ? ORDER BY c.created_at DESC""", u["tenant_id"])
+    rows = db.find("campaigns", tenant_id=u["tenant_id"], order="-created_at")
+    an = db.names("agents", [c.get("agent_id") for c in rows])
+    nums = db.names("phone_numbers", [c.get("phone_number_id") for c in rows], "number")
+    for c in rows:
+        c["agent_name"], c["from_number"] = an.get(c.get("agent_id")), nums.get(c.get("phone_number_id"))
+        done = c.get("status") in ("draft", "completed")
+        c["calling"] = 0 if done else db.count("campaign_contacts", campaign_id=c["id"], status="calling")
+        c["retrying"] = 0 if done else db.count("campaign_contacts", campaign_id=c["id"], status="retry")
+    return rows
 
 
 @router.post("")
 def create(b: CampaignIn, u=Depends(member)):
     if not b.contacts:
         raise HTTPException(400, "Add at least one contact")
-    if not db.one("SELECT id FROM agents WHERE id = ? AND tenant_id = ?", b.agent_id, u["tenant_id"]):
+    if not db.get("agents", b.agent_id, u["tenant_id"]):
         raise HTTPException(404, "Agent not found")
-    if not db.one("SELECT id FROM phone_numbers WHERE id = ? AND tenant_id = ?", b.phone_number_id, u["tenant_id"]):
+    if not db.get("phone_numbers", b.phone_number_id, u["tenant_id"]):
         raise HTTPException(404, "Number not found")
     for v in (b.window_start, b.window_end):
         if v and not HM.match(v):
             raise HTTPException(400, "Calling window times must look like 09:30")
     country = b.country
     if country is None:
-        t = db.one("SELECT country FROM tenants WHERE id = ?", u["tenant_id"])
+        t = db.get("tenants", u["tenant_id"])
         country = (t or {}).get("country")
     contacts, seen, skipped = [], set(), 0
     for ct in b.contacts[:10000]:
@@ -111,8 +114,7 @@ def template(agent_id: Optional[str] = None, country: Optional[str] = None, u=De
     """Excel template with the columns the agent uses as {{variables}}."""
     columns, defaults, name = [], {}, "contacts"
     if agent_id:
-        a = db.one("SELECT name, system_prompt, first_message, voicemail_message, screening_message, variables_json "
-                   "FROM agents WHERE id = ? AND tenant_id = ?", agent_id, u["tenant_id"])
+        a = db.get("agents", agent_id, u["tenant_id"])
         if not a:
             raise HTTPException(404, "Agent not found")
         builtin = set(system_vars({})) | {"customer_name"}
@@ -122,15 +124,25 @@ def template(agent_id: Optional[str] = None, country: Optional[str] = None, u=De
         defaults = jload(a.get("variables_json"), {})
         name = re.sub(r"[^A-Za-z0-9]+", "-", a.get("name") or "agent").strip("-").lower() or "agent"
     if not country:
-        t = db.one("SELECT country FROM tenants WHERE id = ?", u["tenant_id"])
+        t = db.get("tenants", u["tenant_id"])
         country = (t or {}).get("country")
     data = template_xlsx(columns, defaults, country)
     return Response(data, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     headers={"Content-Disposition": f'attachment; filename="batch-template-{name}.xlsx"'})
 
 
+def _with_calls(contacts: list[dict], fields: list[str], **rename) -> list[dict]:
+    """Each contact plus fields of its call (what SQL did with LEFT JOIN calls)."""
+    calls = db.get_many("calls", [r.get("call_id") for r in contacts], fields)
+    for r in contacts:
+        cl = calls.get(r.get("call_id")) or {}
+        for f in fields:
+            r[rename.get(f, f)] = cl.get(f)
+    return contacts
+
+
 def _get(cid, u):
-    c = db.one("SELECT * FROM campaigns WHERE id = ? AND tenant_id = ?", cid, u["tenant_id"])
+    c = db.get("campaigns", cid, u["tenant_id"])
     if not c:
         raise HTTPException(404)
     return c
@@ -139,9 +151,8 @@ def _get(cid, u):
 @router.get("/{cid}")
 def detail(cid: str, u=Depends(current_user)):
     c = _get(cid, u)
-    rows = db.query("""SELECT cc.*, cl.duration_sec, cl.outcome, cl.ended_reason, cl.in_voicemail, cl.call_successful
-                       FROM campaign_contacts cc LEFT JOIN calls cl ON cl.id = cc.call_id
-                       WHERE cc.campaign_id = ? ORDER BY cc.phone""", cid)
+    rows = _with_calls(db.find("campaign_contacts", campaign_id=cid, order="phone"),
+                       ["duration_sec", "outcome", "ended_reason", "in_voicemail", "call_successful"])
     for r in rows:
         r["variables"] = jload(r.pop("variables_json", None), {})
     c["contacts"] = rows
@@ -152,17 +163,19 @@ def detail(cid: str, u=Depends(current_user)):
 def report(cid: str, u=Depends(current_user)):
     """Excel report: summary, contacts to follow up (not reached / goal not achieved), every contact's result."""
     c = _get(cid, u)
-    a = db.one("SELECT name, analysis_fields_json, published_json FROM agents WHERE id = ?", c["agent_id"]) or {}
+    a = db.get("agents", c["agent_id"]) or {}
     pub = jload(a.get("published_json"), {}) or {}
     fields = jload(pub.get("analysis_fields_json") or a.get("analysis_fields_json"), [])
-    rows = db.query("""SELECT cc.phone, cc.name, cc.status, cc.attempts, cc.last_error, cc.variables_json,
-                              cl.started_at, cl.duration_sec, cl.status AS call_status, cl.ended_reason,
-                              cl.in_voicemail, cl.outcome, cl.summary, cl.sentiment, cl.call_successful,
-                              cl.analysis_json
-                       FROM campaign_contacts cc LEFT JOIN calls cl ON cl.id = cc.call_id
-                       WHERE cc.campaign_id = ? ORDER BY cc.name, cc.phone""", cid)
-    totals = db.one("SELECT COUNT(*) AS calls, SUM(cost_usd) AS cost FROM calls WHERE campaign_id = ?", cid) or {}
-    t = db.one("SELECT timezone FROM tenants WHERE id = ?", u["tenant_id"]) or {}
+    contacts = db.find("campaign_contacts", campaign_id=cid, order="name,phone",
+                       fields=["phone", "name", "status", "attempts", "last_error", "variables_json", "call_id"])
+    rows = []
+    for r in _with_calls(contacts, ["started_at", "duration_sec", "status", "ended_reason", "in_voicemail", "outcome",
+                                    "summary", "sentiment", "call_successful", "analysis_json"], status="call_status"):
+        r.pop("id", None)
+        r.pop("call_id", None)
+        rows.append(r)
+    totals = {"calls": db.count("calls", campaign_id=cid), "cost": db.total("calls", "cost_usd", campaign_id=cid)}
+    t = db.get("tenants", u["tenant_id"]) or {}
     data = report_xlsx({**c, "agent_name": a.get("name")}, rows, fields, totals, c.get("timezone") or t.get("timezone"))
     fname = re.sub(r"[^A-Za-z0-9]+", "-", c.get("name") or "batch").strip("-").lower() or "batch"
     return Response(data, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -188,8 +201,7 @@ def pause(cid: str, u=Depends(member)):
 @router.post("/{cid}/stop")
 def stop(cid: str, u=Depends(member)):
     _get(cid, u)
-    db.execute("UPDATE campaign_contacts SET status = 'skipped' WHERE campaign_id = ? AND status IN ('pending', 'retry')",
-               cid)
+    db.update_where("campaign_contacts", {"status": "skipped"}, campaign_id=cid, status=["pending", "retry"])
     db.update("campaigns", cid, {"status": "stopped", "finished_at": db.now()})
     return {"status": "stopped"}
 
@@ -197,8 +209,8 @@ def stop(cid: str, u=Depends(member)):
 @router.post("/{cid}/retry-failed")
 def retry_failed(cid: str, u=Depends(member)):
     c = _get(cid, u)
-    n = db.execute("UPDATE campaign_contacts SET status = 'pending', next_attempt_at = NULL, attempts = 0 "
-                   "WHERE campaign_id = ? AND status = 'failed'", cid)
+    n = db.update_where("campaign_contacts", {"status": "pending", "next_attempt_at": None, "attempts": 0},
+                        campaign_id=cid, status="failed")
     if n and c["status"] in ("completed", "stopped"):
         db.update("campaigns", cid, {"status": "paused"})
     return {"requeued": n}
@@ -207,6 +219,6 @@ def retry_failed(cid: str, u=Depends(member)):
 @router.delete("/{cid}")
 def delete(cid: str, u=Depends(member)):
     _get(cid, u)
-    db.execute("DELETE FROM campaign_contacts WHERE campaign_id = ?", cid)
-    db.execute("DELETE FROM campaigns WHERE id = ? AND tenant_id = ?", cid, u["tenant_id"])
+    db.delete_where("campaign_contacts", campaign_id=cid)
+    db.delete("campaigns", cid, u["tenant_id"])
     return {"ok": True}

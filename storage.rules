@@ -1,0 +1,10 @@
+rules_version = '2';
+// Recordings and voice-clone audio are private. The backend (service account) writes them and hands the
+// dashboard short-lived signed URLs; no direct client access.
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

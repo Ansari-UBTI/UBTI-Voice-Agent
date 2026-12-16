@@ -100,15 +100,15 @@ async def deliver(h: dict, event: str, payload: dict) -> int | None:
             err = str(e)[:400]
         await asyncio.sleep(1.5 * (attempt + 1))
     ok = status is not None and status < 300
-    await asyncio.to_thread(db.execute, "UPDATE webhooks SET last_status = ?, last_fired_at = ?, last_error = ? "
-                                        "WHERE id = ?", "ok" if ok else "failed", db.now(),
-                            None if ok else (err or f"HTTP {status}"), h["id"])
+    await asyncio.to_thread(db.update, "webhooks", h["id"], {"last_status": "ok" if ok else "failed",
+                                                              "last_fired_at": db.now(),
+                                                              "last_error": None if ok else (err or f"HTTP {status}")})
     return status
 
 
 async def fire(tenant_id: str, event: str, payload: dict):
     try:
-        hooks = await asyncio.to_thread(db.query, "SELECT * FROM webhooks WHERE tenant_id = ? AND active = 1", tenant_id)
+        hooks = await asyncio.to_thread(db.find, "webhooks", tenant_id=tenant_id, active=True)
         await asyncio.gather(*[deliver(h, event, payload) for h in hooks if _wants(h, event)])
     except Exception:
         log.exception("webhook delivery failed")
@@ -126,12 +126,11 @@ def public_call(call: dict) -> dict:
 
 async def process(call_id: str, agent: dict | None = None, in_voicemail: bool = False):
     try:
-        call = await asyncio.to_thread(db.one, "SELECT * FROM calls WHERE id = ?", call_id)
+        call = await asyncio.to_thread(db.get, "calls", call_id)
         if not call:
             return
-        turns = await asyncio.to_thread(db.query, "SELECT role, text, offset_ms FROM call_transcripts WHERE call_id = ? "
-                                                  "ORDER BY offset_ms", call_id)
-        t = await asyncio.to_thread(db.one, "SELECT pii_redaction FROM tenants WHERE id = ?", call["tenant_id"])
+        turns = await asyncio.to_thread(db.transcript, call_id)
+        t = await asyncio.to_thread(db.get, "tenants", call["tenant_id"])
         shown = [{**x, "text": pii.redact(x["text"])} for x in turns] if t and t.get("pii_redaction") else turns
         await fire(call["tenant_id"], "call.ended", {**public_call(call), "transcript": shown})
         await analyse_call(call, turns, agent, in_voicemail)
@@ -143,11 +142,9 @@ async def analyse_call(call: dict, turns: list[dict] | None = None, agent: dict 
                        in_voicemail: bool = False):
     cid = call["id"]
     if turns is None:
-        turns = await asyncio.to_thread(db.query, "SELECT role, text, offset_ms FROM call_transcripts WHERE call_id = ? "
-                                                  "ORDER BY offset_ms", cid)
+        turns = await asyncio.to_thread(db.transcript, cid)
     if agent is None:
-        row = await asyncio.to_thread(db.one, "SELECT analysis_fields_json, published_json FROM agents WHERE id = ?",
-                                      call.get("agent_id"))
+        row = await asyncio.to_thread(db.get, "agents", call.get("agent_id"))
         pub = jload((row or {}).get("published_json"), {})
         agent = {"analysis_fields_json": pub.get("analysis_fields_json") or (row or {}).get("analysis_fields_json")}
     fields = [f for f in jload(agent.get("analysis_fields_json"), []) if f.get("name")]
@@ -168,17 +165,16 @@ async def analyse_call(call: dict, turns: list[dict] | None = None, agent: dict 
         if cost:
             upd["cost_ai_usd"] = round((call.get("cost_ai_usd") or 0) + cost, 5)
             upd["cost_usd"] = round((call.get("cost_usd") or 0) + cost, 5)
-    tenant = await asyncio.to_thread(db.one, "SELECT pii_redaction FROM tenants WHERE id = ?", call["tenant_id"])
+    tenant = await asyncio.to_thread(db.get, "tenants", call["tenant_id"])
     if tenant and tenant.get("pii_redaction"):
-        for t in await asyncio.to_thread(db.query, "SELECT id, text FROM call_transcripts WHERE call_id = ?", cid):
-            red = pii.redact(t["text"])
-            if red != t["text"]:
-                await asyncio.to_thread(db.execute, "UPDATE call_transcripts SET text = ? WHERE id = ?", red, t["id"])
+        for t in await asyncio.to_thread(db.find, "call_transcripts", call_id=cid, fields=["text"]):
+            red = pii.redact(t.get("text") or "")
+            if red != (t.get("text") or ""):
+                await asyncio.to_thread(db.update, "call_transcripts", t["id"], {"text": red})
         if upd.get("summary"):
             upd["summary"] = pii.redact(upd["summary"])
     if upd:
         await asyncio.to_thread(db.update, "calls", cid, upd)
-    call = await asyncio.to_thread(db.one, "SELECT * FROM calls WHERE id = ?", cid)
-    turns = await asyncio.to_thread(db.query, "SELECT role, text, offset_ms FROM call_transcripts WHERE call_id = ? "
-                                              "ORDER BY offset_ms", cid)
+    call = await asyncio.to_thread(db.get, "calls", cid)
+    turns = await asyncio.to_thread(db.transcript, cid)
     await fire(call["tenant_id"], "call.analyzed", {**public_call(call), "transcript": turns})

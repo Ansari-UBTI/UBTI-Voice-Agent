@@ -26,13 +26,12 @@ async def live_all(u=Depends(current_user)):
 async def monitor(ws: WebSocket, call_id: str, token: str = ""):
     await ws.accept()
     user = await asyncio.to_thread(user_from_token, token)
-    call = user and await asyncio.to_thread(db.one, "SELECT id, tenant_id FROM calls WHERE id = ?", call_id)
+    call = user and await asyncio.to_thread(db.get, "calls", call_id)
     if not call or (call["tenant_id"] != user["tenant_id"] and not user["is_superadmin"]):
         await ws.close(code=4401)
         return
     # transcript so far, then live lines
-    for t in await asyncio.to_thread(db.query, "SELECT role, text, offset_ms FROM call_transcripts WHERE call_id = ? "
-                                               "ORDER BY offset_ms", call_id):
+    for t in await asyncio.to_thread(db.transcript, call_id):
         await ws.send_json({"type": "transcript", **t})
     can_end = has_role(user, "member")
     await ws.send_json({"type": "hello", "can_end": can_end})

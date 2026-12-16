@@ -1,7 +1,7 @@
 """Hot-path helpers.
 
-Fabric SQL can take many seconds on a cold connection. A phone provider waits only a few seconds for our
-answer webhook, so call set-up must never wait on the database. This module keeps what a call needs in
+A phone provider waits only a few seconds for our answer webhook, so call set-up must never wait on the
+database (a Firestore round trip from the server's region can take tens to hundreds of ms). This module keeps what a call needs in
 memory (numbers, agents, tenant limits, knowledge base) and writes call rows in the background.
 """
 import asyncio
@@ -100,7 +100,7 @@ async def get_agent_row(agent_id: str) -> dict | None:
     if not agent_id:
         return None
     try:
-        return await cached(("agent", agent_id), 30, lambda: db.one("SELECT * FROM agents WHERE id = ?", agent_id),
+        return await cached(("agent", agent_id), 30, lambda: db.get("agents", agent_id),
                             swr=True)
     except Exception:
         return None
@@ -117,7 +117,7 @@ async def get_agent(agent_id: str, draft: bool = False) -> dict | None:
 async def _refresh_numbers(raise_on_error: bool = False):
     try:
         rows = await asyncio.wait_for(
-            asyncio.to_thread(db.query, "SELECT * FROM phone_numbers WHERE status = 'active'"), 8)
+            asyncio.to_thread(db.find, "phone_numbers", status="active"), 8)
         _numbers.update(ts=time.time(), rows=rows)
     except Exception as e:
         log.warning("phone number refresh failed: %s", e)
@@ -146,13 +146,11 @@ def numbers_changed():
 # ---------------- tenant limits ----------------
 
 def _load_tenant(tid: str):
-    t = db.one("SELECT * FROM tenants WHERE id = ?", tid)
+    t = db.get("tenants", tid)
     if not t:
         return None
     month = db.now().replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-    used = db.scalar("SELECT ISNULL(SUM(duration_sec), 0) FROM calls WHERE tenant_id = ? AND started_at >= ?",
-                     tid, month) or 0
-    t["used_min"] = used / 60
+    t["used_min"] = (db.total("calls", "duration_sec", ("started_at", ">=", month), tenant_id=tid) or 0) / 60
     return t
 
 
@@ -186,7 +184,7 @@ def insert_call_bg(row: dict):
         try:
             await asyncio.to_thread(db.insert, "calls", row)
         except Exception:
-            log.exception("[%s] could not insert call row", cid[:8])
+            log.exception("[%s] could not insert call row", cid)
 
     _inserts[cid] = asyncio.create_task(_do())
 
@@ -206,13 +204,13 @@ def db_update_bg(cid: str, data: dict):
         try:
             await asyncio.to_thread(db.update, "calls", cid, data)
         except Exception:
-            log.exception("[%s] call update failed", cid[:8])
+            log.exception("[%s] call update failed", cid)
 
     asyncio.create_task(_do())
 
 
 async def get_call(cid: str) -> dict | None:
-    return CALLS.get(cid) or await asyncio.to_thread(db.one, "SELECT * FROM calls WHERE id = ?", cid)
+    return CALLS.get(cid) or await asyncio.to_thread(db.get, "calls", cid)
 
 
 def finish(cid: str):
@@ -223,25 +221,19 @@ def finish(cid: str):
 # ---------------- warm-up & keep-alive ----------------
 
 def _load_all():
-    agents = db.query("SELECT * FROM agents")
-    tenants = db.query("SELECT * FROM tenants")
+    agents = db.find("agents")
+    tenants = db.find("tenants")
     month = db.now().replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-    used = {r["tenant_id"]: r["s"] for r in db.query(
-        "SELECT tenant_id, ISNULL(SUM(duration_sec), 0) AS s FROM calls WHERE started_at >= ? GROUP BY tenant_id",
-        month)}
+    used = {t["id"]: db.total("calls", "duration_sec", ("started_at", ">=", month), tenant_id=t["id"]) or 0
+            for t in tenants}
     return agents, tenants, used
 
 
-async def warm(n: int = 8):
-    """Open n database connections up front, keep Fabric awake, and preload agents / tenants / numbers."""
-    def one():
-        db.scalar("SELECT 1")
-        time.sleep(0.3)   # keeps each worker thread busy so every thread opens its own connection
-
+async def warm():
+    """Open the Firestore channel and preload agents / tenants / numbers, so the first call needs no reads."""
     t0 = time.time()
-    results = await asyncio.gather(*[asyncio.to_thread(one) for _ in range(n)], asyncio.to_thread(_load_all),
-                                   _refresh_numbers(), return_exceptions=True)
-    loaded = results[n]
+    results = await asyncio.gather(asyncio.to_thread(_load_all), _refresh_numbers(), return_exceptions=True)
+    loaded = results[0]
     if isinstance(loaded, Exception):
         log.warning("preload failed: %s", loaded)
     else:
@@ -252,14 +244,15 @@ async def warm(n: int = 8):
         for t in tenants:
             t["used_min"] = (used.get(t["id"], 0) or 0) / 60
             _cache[("tenant", t["id"])] = (now, t)
-    log.debug("database warm: %d connections, %d agents, %d numbers ready in %.1fs", n,
+    log.debug("database warm: %d agents, %d numbers ready in %.1fs",
               0 if isinstance(loaded, Exception) else len(loaded[0]), len(_numbers["rows"]), time.time() - t0)
 
 
 async def keepalive():
+    """Refresh the preloaded data every 5 minutes (edits also drop their cache entries at once)."""
     while True:
         try:
-            await warm(8)
+            await warm()
         except Exception as e:
             log.warning("database warm-up failed: %s", e)
-        await asyncio.sleep(150)
+        await asyncio.sleep(300)

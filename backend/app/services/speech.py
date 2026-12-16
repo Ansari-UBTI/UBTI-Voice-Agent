@@ -53,7 +53,7 @@ async def _wait(c: httpx.AsyncClient, r: httpx.Response):
 
 async def create_personal_voice(voice_id: str):
     """Runs after admin approval: project -> consent -> personal voice -> speakerProfileId."""
-    v = await asyncio.to_thread(db.one, "SELECT * FROM voices WHERE id = ?", voice_id)
+    v = await asyncio.to_thread(db.get, "voices", voice_id)
     base = f"https://{settings.SPEECH_REGION}.api.cognitive.microsoft.com/customvoice"
     pid, cid, vid = f"ubti-{v['tenant_id'][:8]}", f"consent-{voice_id[:18]}", f"pv-{voice_id[:18]}"
     try:

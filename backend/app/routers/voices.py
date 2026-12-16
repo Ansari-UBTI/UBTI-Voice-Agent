@@ -24,8 +24,8 @@ SAMPLE = {"en": "Hi there! Thanks for calling. I'd be happy to help you with tha
 
 @router.get("")
 def library(u=Depends(current_user)):
-    cloned = db.query("SELECT id, name, locale, status, speaker_profile_id, created_at, error FROM voices "
-                      "WHERE tenant_id = ? ORDER BY created_at DESC", u["tenant_id"])
+    cloned = db.find("voices", tenant_id=u["tenant_id"], order="-created_at",
+                     fields=["name", "locale", "status", "speaker_profile_id", "created_at", "error"])
     return {"premade": VOICES, "cloned": cloned}
 
 
@@ -35,8 +35,7 @@ async def preview(voice: str = "", locale: str = "en-US", text: str = "", voice_
     text = text or SAMPLE.get(locale[:2], SAMPLE["en"])
     spid = None
     if voice_id:
-        v = await asyncio.to_thread(db.one, "SELECT * FROM voices WHERE id = ? AND tenant_id = ?", voice_id,
-                                    u["tenant_id"])
+        v = await asyncio.to_thread(db.get, "voices", voice_id, u["tenant_id"])
         if not v or not v.get("speaker_profile_id"):
             raise HTTPException(400, "Voice not ready yet")
         spid, locale = v["speaker_profile_id"], v["locale"]
@@ -65,7 +64,7 @@ def _to_wav(data: bytes) -> bytes:
 async def clone(name: str = Form(...), locale: str = Form("en-IN"), talent_name: str = Form(...),
                 company_name: str = Form(...), consent_audio: UploadFile = File(...),
                 sample_audio: UploadFile = File(...), u=Depends(member)):
-    vid = db.new_id()
+    vid = db.make_id("voices", {"name": name})
     paths = {}
     for f, kind in ((consent_audio, "consent"), (sample_audio, "sample")):
         data = await f.read()
@@ -84,10 +83,10 @@ async def clone(name: str = Form(...), locale: str = Form("en-IN"), talent_name:
 
 @router.delete("/{voice_id}")
 def delete_voice(voice_id: str, u=Depends(member)):
-    v = db.one("SELECT consent_path, sample_path FROM voices WHERE id = ? AND tenant_id = ?", voice_id, u["tenant_id"])
+    v = db.get("voices", voice_id, u["tenant_id"])
     if v:
         for p in (v.get("consent_path"), v.get("sample_path")):
             if p:
                 storage.delete(p)
-    db.execute("DELETE FROM voices WHERE id = ? AND tenant_id = ?", voice_id, u["tenant_id"])
+        db.delete("voices", voice_id)
     return {"ok": True}

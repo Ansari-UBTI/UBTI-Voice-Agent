@@ -22,7 +22,7 @@ def _loads(s, default):
 
 
 def load_tools(agent_id: str) -> list[dict]:
-    rows = db.query("SELECT * FROM agent_tools WHERE agent_id = ? AND enabled = 1", agent_id)
+    rows = db.find("agent_tools", agent_id=agent_id, enabled=True, order="created_at")
     for r in rows:
         r["params"] = _loads(r.get("parameters_json"), [])
         r["headers"] = _loads(r.get("headers_json"), {})

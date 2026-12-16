@@ -32,7 +32,7 @@ def media_url(provider: str, call_id: str) -> str:
 # ---------------- credentials ----------------
 
 def credentials(tenant_id: str, provider: str) -> dict:
-    row = db.one("SELECT * FROM provider_credentials WHERE tenant_id = ? AND provider = ?", tenant_id, provider)
+    row = db.first("provider_credentials", tenant_id=tenant_id, provider=provider)
     if row and (row.get("account_id") or row.get("auth_token_enc")):
         return {"id": row.get("account_id") or "", "token": decrypt(row["auth_token_enc"]), "own": True}
     if provider == "vobiz":
@@ -98,12 +98,12 @@ async def _acs_ring_guard(tenant_id: str, call_id: str, conn_id: str, seconds: i
     await asyncio.sleep(seconds)
     if await bus.kv_get(f"acs_connected:{call_id}", as_json=False):
         return
-    log.info("[%s] no answer after %ss - cancelling", call_id[:8], seconds)
+    log.info("[%s] no answer after %ss - cancelling", call_id, seconds)
     try:
         conn = (await acs_for(tenant_id)).get_call_connection(conn_id)
         await conn.hang_up(is_for_everyone=True)
     except Exception as e:
-        log.warning("[%s] ACS cancel failed: %s", call_id[:8], e)
+        log.warning("[%s] ACS cancel failed: %s", call_id, e)
     hot.db_update_bg(call_id, {"status": "no-answer", "ended_at": db.now(), "ended_reason": "no_answer"})
     await bus.live_remove(tenant_id, call_id)
 
@@ -209,7 +209,7 @@ async def transfer(call: dict, number: str, mode: str, summary: str, ring: int) 
                              headers={"X-Auth-ID": c["id"], "X-Auth-Token": c["token"]},
                              json={"legs": "aleg", "aleg_url": cb("/telephony/vobiz/transfer", cid),
                                    "aleg_method": "POST"})
-            log.info("[%s] Vobiz transfer API: HTTP %s %s", cid[:8], r.status_code, r.text[:200])
+            log.info("[%s] Vobiz transfer API: HTTP %s %s", cid, r.status_code, r.text[:200])
             r.raise_for_status()
         return "handoff"
     if provider == "acs":

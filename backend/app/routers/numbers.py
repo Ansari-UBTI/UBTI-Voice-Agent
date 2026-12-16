@@ -45,13 +45,12 @@ def _webhooks(provider: str, tenant_id: str, own_acs: bool = True) -> dict:
 
 
 def _own_acs(tenant_id: str) -> bool:
-    return bool(db.one("SELECT id FROM provider_credentials WHERE tenant_id = ? AND provider = 'acs'", tenant_id))
+    return db.exists("provider_credentials", tenant_id=tenant_id, provider="acs")
 
 
 @router.get("/providers")
 def providers(u=Depends(current_user)):
-    rows = db.query("SELECT provider, account_id, updated_at FROM provider_credentials WHERE tenant_id = ?",
-                    u["tenant_id"])
+    rows = db.find("provider_credentials", tenant_id=u["tenant_id"], fields=["provider", "account_id", "updated_at"])
     have = {r["provider"]: r for r in rows}
     env = {"vobiz": bool(settings.VOBIZ_AUTH_ID), "twilio": bool(settings.TWILIO_ACCOUNT_SID),
            "acs": bool(settings.ACS_CONNECTION_STRING)}
@@ -75,7 +74,7 @@ def save_provider(b: CredIn, u=Depends(admin)):
     if b.provider == "acs":
         m = re.search(r"endpoint=https://([^/;]+)", b.auth_token, re.I)
         account = account or (m.group(1) if m else "acs")
-    db.execute("DELETE FROM provider_credentials WHERE tenant_id = ? AND provider = ?", u["tenant_id"], b.provider)
+    db.delete_where("provider_credentials", tenant_id=u["tenant_id"], provider=b.provider)
     db.insert("provider_credentials", {"tenant_id": u["tenant_id"], "provider": b.provider, "account_id": account,
                                        "auth_token_enc": encrypt(b.auth_token.strip()), "updated_at": db.now()})
     hot.drop(("cred", u["tenant_id"], b.provider))
@@ -85,15 +84,17 @@ def save_provider(b: CredIn, u=Depends(admin)):
 
 @router.delete("/providers/{provider}")
 def remove_provider(provider: str, u=Depends(admin)):
-    db.execute("DELETE FROM provider_credentials WHERE tenant_id = ? AND provider = ?", u["tenant_id"], provider)
+    db.delete_where("provider_credentials", tenant_id=u["tenant_id"], provider=provider)
     hot.drop(("cred", u["tenant_id"], provider))
     return {"ok": True}
 
 
 @router.get("")
 def list_numbers(u=Depends(current_user)):
-    rows = db.query("""SELECT p.*, a.name AS agent_name FROM phone_numbers p LEFT JOIN agents a ON a.id = p.agent_id
-                       WHERE p.tenant_id = ? ORDER BY p.created_at DESC""", u["tenant_id"])
+    rows = db.find("phone_numbers", tenant_id=u["tenant_id"], order="-created_at")
+    an = db.names("agents", [r.get("agent_id") for r in rows])
+    for r in rows:
+        r["agent_name"] = an.get(r.get("agent_id"))
     show = u.get("role") in ("owner", "admin") or u.get("is_superadmin")
     own_acs = _own_acs(u["tenant_id"]) if show else True
     for r in rows:
@@ -102,7 +103,7 @@ def list_numbers(u=Depends(current_user)):
 
 
 def _check_agent(u, agent_id):
-    if agent_id and not db.one("SELECT id FROM agents WHERE id = ? AND tenant_id = ?", agent_id, u["tenant_id"]):
+    if agent_id and not db.get("agents", agent_id, u["tenant_id"]):
         raise HTTPException(404, "Agent not found")
 
 
@@ -113,7 +114,7 @@ def add_number(b: NumberIn, u=Depends(admin)):
         raise HTTPException(400, "Enter the number in international format, e.g. +9180XXXXXXXX")
     if b.provider not in PROVIDERS:
         raise HTTPException(400, "Provider must be vobiz, twilio or acs")
-    if db.one("SELECT id FROM phone_numbers WHERE number = ?", num):
+    if db.exists("phone_numbers", number=num):
         raise HTTPException(400, "This number is already connected")
     _check_agent(u, b.agent_id)
     r = db.insert("phone_numbers", {"tenant_id": u["tenant_id"], "provider": b.provider, "number": num,
@@ -139,7 +140,7 @@ def update_number(nid: str, b: NumberUpd, u=Depends(member)):
 
 @router.delete("/{nid}")
 def delete_number(nid: str, u=Depends(admin)):
-    db.execute("DELETE FROM phone_numbers WHERE id = ? AND tenant_id = ?", nid, u["tenant_id"])
+    db.delete("phone_numbers", nid, u["tenant_id"])
     hot.numbers_changed()
     db.audit(u["tenant_id"], u["id"], "number.delete", nid)
     return {"ok": True}

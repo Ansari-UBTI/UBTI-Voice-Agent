@@ -72,12 +72,12 @@ async def index_doc(doc: dict):
     try:
         vecs = await embed(chunks)
     except Exception as e:
-        log.warning("embedding failed for %s, using keyword search: %s", doc["id"][:8], e)
-    await asyncio.to_thread(db.execute, "DELETE FROM knowledge_chunks WHERE doc_id = ?", doc["id"])
-    for i, ch in enumerate(chunks):
-        await asyncio.to_thread(db.insert, "knowledge_chunks", {
-            "doc_id": doc["id"], "tenant_id": doc["tenant_id"], "agent_id": doc.get("agent_id"), "seq": i,
-            "text": ch, "embedding": vecs[i].tobytes() if vecs else None, "created_at": db.now()})
+        log.warning("embedding failed for %s, using keyword search: %s", doc["id"], e)
+    await asyncio.to_thread(db.delete_where, "knowledge_chunks", doc_id=doc["id"])
+    await asyncio.to_thread(db.insert_many, "knowledge_chunks", [
+        {"doc_id": doc["id"], "tenant_id": doc["tenant_id"], "agent_id": doc.get("agent_id"), "seq": i,
+         "text": ch, "embedding": vecs[i].tobytes() if vecs else None, "created_at": db.now()}
+        for i, ch in enumerate(chunks)], 100)
     await asyncio.to_thread(db.update, "knowledge_docs", doc["id"], {"chunks": len(chunks), "embedded": bool(vecs)})
     await invalidate()
 
@@ -142,13 +142,21 @@ class Index:
 
 
 def _load(tenant_id: str, agent_id: str) -> Index:
-    docs = db.query("SELECT id, name, content, chars, chunks FROM knowledge_docs WHERE tenant_id = ? AND "
-                    "(agent_id = ? OR agent_id IS NULL) ORDER BY created_at", tenant_id, agent_id)
+    # this agent's documents + the shared ones (agent_id null)
+    fields = ["name", "content", "chars", "chunks", "created_at"]
+    docs = db.find("knowledge_docs", tenant_id=tenant_id, agent_id=agent_id, fields=fields) + \
+        db.find("knowledge_docs", tenant_id=tenant_id, agent_id=None, fields=fields)
+    docs.sort(key=lambda d: d.get("created_at") or "")
     chunks = []
     if sum(d.get("chars") or 0 for d in docs) > settings.KB_INLINE_CHARS:
-        chunks = db.query("SELECT k.doc_id, k.seq, k.text, k.embedding, d.name FROM knowledge_chunks k "
-                          "JOIN knowledge_docs d ON d.id = k.doc_id WHERE k.tenant_id = ? AND "
-                          "(k.agent_id = ? OR k.agent_id IS NULL) ORDER BY k.doc_id, k.seq", tenant_id, agent_id)
+        cf = ["doc_id", "seq", "text", "embedding"]
+        chunks = db.find("knowledge_chunks", tenant_id=tenant_id, agent_id=agent_id, fields=cf) + \
+            db.find("knowledge_chunks", tenant_id=tenant_id, agent_id=None, fields=cf)
+        names = {d["id"]: d["name"] for d in docs}
+        chunks = [{"doc_id": c["doc_id"], "seq": c.get("seq") or 0, "text": c.get("text") or "",
+                   "embedding": c.get("embedding"), "name": names[c["doc_id"]]}
+                  for c in chunks if c.get("doc_id") in names]
+        chunks.sort(key=lambda c: (c["doc_id"], c["seq"]))
         have = {c["doc_id"] for c in chunks}
         for d in docs:                                   # documents added before chunking existed
             if d["id"] not in have:

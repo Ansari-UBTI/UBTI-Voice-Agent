@@ -41,12 +41,12 @@ class TestIn(BaseModel):
 
 
 def _agent(agent_id, u):
-    if not db.one("SELECT id FROM agents WHERE id = ? AND tenant_id = ?", agent_id, u["tenant_id"]):
+    if not db.get("agents", agent_id, u["tenant_id"]):
         raise HTTPException(404, "Agent not found")
 
 
 def _touch(agent_id):
-    db.execute("UPDATE agents SET updated_at = ? WHERE id = ?", db.now(), agent_id)
+    db.update("agents", agent_id, {"updated_at": db.now()})
     hot.drop(("tools", agent_id))
     hot.drop_agent(agent_id)
 
@@ -79,13 +79,12 @@ def _out(r):
 @router.get("")
 def list_tools(agent_id: str, u=Depends(current_user)):
     _agent(agent_id, u)
-    return [_out(r) for r in db.query("SELECT * FROM agent_tools WHERE agent_id = ? AND tenant_id = ? "
-                                      "ORDER BY created_at", agent_id, u["tenant_id"])]
+    return [_out(r) for r in db.find("agent_tools", agent_id=agent_id, tenant_id=u["tenant_id"], order="created_at")]
 
 
 def _create(agent_id, row, u):
     _agent(agent_id, u)
-    if db.one("SELECT id FROM agent_tools WHERE agent_id = ? AND name = ?", agent_id, row["name"]):
+    if db.exists("agent_tools", agent_id=agent_id, name=row["name"]):
         raise HTTPException(400, "A function with this name already exists")
     r = db.insert("agent_tools", {**row, "tenant_id": u["tenant_id"], "agent_id": agent_id, "created_at": db.now()})
     _touch(agent_id)
@@ -95,7 +94,7 @@ def _create(agent_id, row, u):
 
 def _update(agent_id, tool_id, row, u):
     _agent(agent_id, u)
-    if db.one("SELECT id FROM agent_tools WHERE agent_id = ? AND name = ? AND id <> ?", agent_id, row["name"], tool_id):
+    if any(t["id"] != tool_id for t in db.find("agent_tools", agent_id=agent_id, name=row["name"], fields=["name"])):
         raise HTTPException(400, "A function with this name already exists")
     if not db.update("agent_tools", tool_id, row, u["tenant_id"]):
         raise HTTPException(404, "Function not found")
@@ -115,8 +114,9 @@ async def update_tool(agent_id: str, tool_id: str, b: ToolIn, u=Depends(member))
 
 @router.delete("/{tool_id}")
 def delete_tool(agent_id: str, tool_id: str, u=Depends(member)):
-    db.execute("DELETE FROM agent_tools WHERE id = ? AND agent_id = ? AND tenant_id = ?", tool_id, agent_id,
-               u["tenant_id"])
+    t = db.get("agent_tools", tool_id, u["tenant_id"])
+    if t and t.get("agent_id") == agent_id:
+        db.delete("agent_tools", tool_id)
     _touch(agent_id)
     return {"ok": True}
 

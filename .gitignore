@@ -40,3 +40,13 @@ tmp/
 .DS_Store
 Thumbs.db
 desktop.ini
+# Firebase service-account keys (never commit)
+*firebase-adminsdk*.json
+serviceAccount*.json
+service-account*.json
+
+# old -> new document id mapping from the Firestore move (contains user emails)
+backend/rekey-map.json
+
+# TypeScript build cache
+*.tsbuildinfo

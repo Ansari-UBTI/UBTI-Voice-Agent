@@ -1,0 +1,256 @@
+{
+  "indexes": [
+    {
+      "collectionGroup": "calls",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "tenant_id",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "started_at",
+          "order": "DESCENDING"
+        }
+      ]
+    },
+    {
+      "collectionGroup": "calls",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "agent_id",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "started_at",
+          "order": "DESCENDING"
+        }
+      ]
+    },
+    {
+      "collectionGroup": "calls",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "status",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "started_at",
+          "order": "DESCENDING"
+        }
+      ]
+    },
+    {
+      "collectionGroup": "calls",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "direction",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "started_at",
+          "order": "DESCENDING"
+        }
+      ]
+    },
+    {
+      "collectionGroup": "calls",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "ended_reason",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "started_at",
+          "order": "DESCENDING"
+        }
+      ]
+    },
+    {
+      "collectionGroup": "calls",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "tenant_id",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "started_at",
+          "order": "ASCENDING"
+        }
+      ]
+    },
+    {
+      "collectionGroup": "calls",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "status",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "started_at",
+          "order": "ASCENDING"
+        }
+      ]
+    },
+    {
+      "collectionGroup": "audit_logs",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "tenant_id",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "created_at",
+          "order": "DESCENDING"
+        }
+      ]
+    },
+    {
+      "collectionGroup": "campaign_contacts",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "campaign_id",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "status",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "next_attempt_at",
+          "order": "ASCENDING"
+        }
+      ]
+    }
+  ],
+  "fieldOverrides": [
+    {
+      "collectionGroup": "agents",
+      "fieldPath": "system_prompt",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "agents",
+      "fieldPath": "first_message",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "agents",
+      "fieldPath": "published_json",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "agents",
+      "fieldPath": "voicemail_message",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "agents",
+      "fieldPath": "analysis_fields_json",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "agents",
+      "fieldPath": "variables_json",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "agents",
+      "fieldPath": "boosted_keywords",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "agent_versions",
+      "fieldPath": "config_json",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "agent_tools",
+      "fieldPath": "description",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "agent_tools",
+      "fieldPath": "headers_json",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "agent_tools",
+      "fieldPath": "parameters_json",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "calls",
+      "fieldPath": "summary",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "calls",
+      "fieldPath": "analysis_json",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "calls",
+      "fieldPath": "variables_json",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "calls",
+      "fieldPath": "metadata_json",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "calls",
+      "fieldPath": "usage_json",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "calls",
+      "fieldPath": "error",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "call_transcripts",
+      "fieldPath": "text",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "knowledge_docs",
+      "fieldPath": "content",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "knowledge_chunks",
+      "fieldPath": "text",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "knowledge_chunks",
+      "fieldPath": "embedding",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "campaign_contacts",
+      "fieldPath": "variables_json",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "users",
+      "fieldPath": "password_hash",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "provider_credentials",
+      "fieldPath": "auth_token_enc",
+      "indexes": []
+    }
+  ]
+}

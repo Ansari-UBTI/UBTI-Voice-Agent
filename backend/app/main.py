@@ -1,4 +1,5 @@
 import asyncio
+import datetime
 import logging
 import os
 from concurrent.futures import ThreadPoolExecutor
@@ -17,7 +18,7 @@ from .security import check_production_settings, hash_password
 from .services import aio, bus, hot, scheduler
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-for noisy in ("azure", "httpx", "websockets"):
+for noisy in ("azure", "httpx", "websockets", "google", "urllib3"):
     logging.getLogger(noisy).setLevel(logging.WARNING)
 log = logging.getLogger("ubti")
 
@@ -25,7 +26,7 @@ log = logging.getLogger("ubti")
 def seed_admin():
     if not (settings.ADMIN_EMAIL and settings.ADMIN_PASSWORD):
         return
-    if db.one("SELECT id FROM users WHERE email = ?", settings.ADMIN_EMAIL.lower()):
+    if db.exists("users", email=settings.ADMIN_EMAIL.lower()):
         return
     t = db.insert("tenants", {"name": "UBTI Platform", "plan": "enterprise", "status": "active", "country": "IN",
                               "minutes_quota": 100000, "max_concurrent_calls": 50, "created_at": db.now()})
@@ -37,12 +38,9 @@ def seed_admin():
 
 def close_stale_calls():
     """Calls left 'in-progress' by a crash/restart. With several replicas (Redis) only clearly dead rows."""
-    if bus.DISTRIBUTED:
-        n = db.execute("UPDATE calls SET status = 'failed', ended_reason = 'server_restart', ended_at = SYSUTCDATETIME() "
-                       "WHERE status = 'in-progress' AND started_at < DATEADD(hour, -3, SYSUTCDATETIME())")
-    else:
-        n = db.execute("UPDATE calls SET status = 'failed', ended_reason = 'server_restart', ended_at = SYSUTCDATETIME() "
-                       "WHERE status = 'in-progress'")
+    where = [("started_at", "<", db.now() - datetime.timedelta(hours=3))] if bus.DISTRIBUTED else []
+    n = db.update_where("calls", {"status": "failed", "ended_reason": "server_restart", "ended_at": db.now()},
+                        *where, status="in-progress")
     if n:
         log.info("Closed %s stale calls from previous run", n)
 
@@ -54,17 +52,17 @@ async def lifespan(app: FastAPI):
     os.makedirs(settings.TMP_DIR, exist_ok=True)
     loop = asyncio.get_running_loop()
     aio.set_main_loop(loop)
-    # A small fixed pool = a small number of long-lived, already-open database connections.
+    # Database and storage calls run in this pool (the Firestore client is thread-safe and shares one channel).
     loop.set_default_executor(ThreadPoolExecutor(max_workers=16, thread_name_prefix="db"))
     try:
         if settings.AUTO_MIGRATE:
             await asyncio.to_thread(migrate.run)
         await asyncio.to_thread(seed_admin)
         await asyncio.to_thread(close_stale_calls)
-        log.info("Connected to Fabric SQL: %s", settings.FABRIC_SQL_DATABASE)
+        log.info("Connected to Firestore: project %s", db.client().project)
     except Exception as e:
-        log.error("Fabric SQL not reachable at startup: %s", e)
-    bg = [asyncio.create_task(hot.keepalive()),      # warms connections now and every 2.5 minutes
+        log.error("Firestore not reachable at startup: %s", e)
+    bg = [asyncio.create_task(hot.keepalive()),      # preloads agents / tenants / numbers now and every 5 minutes
           asyncio.create_task(scheduler.loop()),      # batch calls, stuck calls, retention
           asyncio.create_task(hot.cache_listener())]
     log.info("%s ready (%s)", settings.APP_NAME, "Redis - multi-replica" if bus.DISTRIBUTED else "single replica")

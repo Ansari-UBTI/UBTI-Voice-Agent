@@ -434,7 +434,7 @@ async def prepare(agent: dict, fmt: str, call: dict) -> Prepared:
         try:
             return await kb.index_for(agent)
         except Exception as e:
-            log.warning("knowledge base not loaded for agent %s: %s", agent["id"][:8], e)
+            log.warning("knowledge base not loaded for agent %s: %s", agent["id"], e)
             return None
 
     async def tools_():
@@ -489,7 +489,7 @@ def reap_unclaimed(call_id: str, tenant_id: str | None):
         _close_task(t)
         return
     log.warning("[%s] the phone provider never opened the media stream (check PUBLIC_BASE_URL and the answer URL) "
-                "- closing", call_id[:8])
+                "- closing", call_id)
     _close_task(t)
     if tenant_id:
         spawn(bus.live_remove(tenant_id, call_id))
@@ -512,7 +512,7 @@ class CallSession:
         self.agent = {**agent, "_provider": provider}
         self.ad = ADAPTERS[provider]()
         self.id = call["id"]
-        self.tag = self.id[:8]
+        self.tag = self.id
         self.direction = call.get("direction") or "inbound"
         now = time.time()
         self.t0 = now

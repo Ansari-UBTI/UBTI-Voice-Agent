@@ -33,27 +33,24 @@ class Settings:
     PUBLIC_BASE_URL = env("PUBLIC_BASE_URL", "http://localhost:8000").rstrip("/")
     FRONTEND_ORIGIN = env("FRONTEND_ORIGIN", "http://localhost:5173")
     STATIC_DIR = env("STATIC_DIR", "./static")          # built React app (served by FastAPI in the container)
-    UPLOAD_DIR = env("UPLOAD_DIR", "./uploads")          # local storage fallback when no Azure Blob is configured
+    UPLOAD_DIR = env("UPLOAD_DIR", "./uploads")          # local storage fallback when no Firebase Storage bucket is set
     TMP_DIR = env("TMP_DIR", "/tmp/ubti")
     ADMIN_EMAIL = env("ADMIN_EMAIL")
     ADMIN_PASSWORD = env("ADMIN_PASSWORD")
     AUTO_MIGRATE = flag("AUTO_MIGRATE", True)
 
-    # ---- database (Microsoft Fabric SQL database) ----
-    FABRIC_SQL_SERVER = env("FABRIC_SQL_SERVER")
-    FABRIC_SQL_DATABASE = env("FABRIC_SQL_DATABASE")
-    ODBC_DRIVER = env("ODBC_DRIVER", "ODBC Driver 18 for SQL Server")
-    FABRIC_AUTH_MODE = env("FABRIC_AUTH_MODE", "cli")    # cli | sp | msi | interactive
-    AZURE_TENANT_ID = env("AZURE_TENANT_ID")
-    AZURE_CLIENT_ID = env("AZURE_CLIENT_ID")
-    AZURE_CLIENT_SECRET = env("AZURE_CLIENT_SECRET")
+    # ---- database: Google Cloud Firestore (Native mode) in the Firebase project ----
+    # FIREBASE_CREDENTIALS: service-account JSON (raw, base64 or a file path). Unset = Application Default Credentials.
+    FIREBASE_CREDENTIALS = env("FIREBASE_CREDENTIALS")
+    FIREBASE_PROJECT_ID = env("FIREBASE_PROJECT_ID")          # defaults to the project in the credentials
+    FIRESTORE_DATABASE = env("FIRESTORE_DATABASE", "(default)")
 
     # ---- Redis (optional - needed only when you run more than one replica) ----
     REDIS_URL = env("REDIS_URL")
 
-    # ---- storage for recordings and voice-clone audio ----
-    AZURE_STORAGE_CONNECTION_STRING = env("AZURE_STORAGE_CONNECTION_STRING")
-    AZURE_STORAGE_CONTAINER = env("AZURE_STORAGE_CONTAINER", "ubti-voice")
+    # ---- storage for recordings and voice-clone audio: Firebase Storage (same credentials as Firestore) ----
+    # e.g. my-project.firebasestorage.app (or my-project.appspot.com). Unset = local UPLOAD_DIR (development only).
+    FIREBASE_STORAGE_BUCKET = env("FIREBASE_STORAGE_BUCKET").removeprefix("gs://").rstrip("/")
 
     # ---- Azure Voice Live ----
     VL_ENDPOINT = env("AZURE_VOICELIVE_ENDPOINT").rstrip("/")

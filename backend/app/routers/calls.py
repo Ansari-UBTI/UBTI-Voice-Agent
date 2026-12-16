@@ -28,46 +28,53 @@ class OutboundIn(BaseModel):
     metadata: Optional[dict[str, Any]] = None       # stored with the call and sent back in webhooks
 
 
-def _filters(u, agent_id, status, direction, q, reason=""):
-    where, p = ["c.tenant_id = ?"], [u["tenant_id"]]
-    if agent_id:
-        where.append("c.agent_id = ?"); p.append(agent_id)
-    if status:
-        where.append("c.status = ?"); p.append(status)
-    if direction:
-        where.append("c.direction = ?"); p.append(direction)
-    if reason:
-        where.append("c.ended_reason = ?"); p.append(reason)
-    if q:
-        where.append("(c.from_number LIKE ? OR c.to_number LIKE ? OR c.summary LIKE ?)"); p += [f"%{q}%"] * 3
-    return " AND ".join(where), p
+LIST_FIELDS = ["agent_id", "direction", "provider", "from_number", "to_number", "status", "started_at",
+               "duration_sec", "sentiment", "outcome", "cost_usd", "ended_reason", "in_voicemail", "call_successful",
+               "transferred", "campaign_id", "agent_version", "recording_path"]
+SEARCH_SCAN = 3000          # Firestore has no substring search: text search looks through the newest calls only
 
 
-LIST_COLS = ("c.id, c.agent_id, c.direction, c.provider, c.from_number, c.to_number, c.status, c.started_at, "
-             "c.duration_sec, c.sentiment, c.outcome, c.cost_usd, c.ended_reason, c.in_voicemail, "
-             "c.call_successful, c.transferred, c.campaign_id, c.agent_version, "
-             "CASE WHEN c.recording_path IS NULL THEN 0 ELSE 1 END AS has_recording")
+def _list_row(c: dict) -> dict:
+    c["has_recording"] = bool(c.pop("recording_path", None))
+    return c
 
 
 @router.get("")
 def list_calls(page: int = 1, size: int = 20, agent_id: str = "", status: str = "", direction: str = "",
                q: str = "", reason: str = "", u=Depends(current_user)):
-    w, p = _filters(u, agent_id, status, direction, q, reason)
-    total = db.scalar(f"SELECT COUNT(*) FROM calls c WHERE {w}", *p)
-    rows = db.query(f"""SELECT {LIST_COLS}, a.name AS agent_name FROM calls c LEFT JOIN agents a ON a.id = c.agent_id
-                        WHERE {w} ORDER BY c.started_at DESC OFFSET ? ROWS FETCH NEXT ? ROWS ONLY""",
-                    *p, (max(page, 1) - 1) * size, min(size, 100))
+    eq = {"tenant_id": u["tenant_id"]}
+    for k, v in (("agent_id", agent_id), ("status", status), ("direction", direction), ("ended_reason", reason)):
+        if v:
+            eq[k] = v
+    size, skip = min(max(size, 1), 100), (max(page, 1) - 1) * min(max(size, 1), 100)
+    if q:
+        needle = q.lower()
+        scan = db.find("calls", order="-started_at", limit=SEARCH_SCAN, fields=LIST_FIELDS + ["summary"], **eq)
+        hits = [c for c in scan if any(needle in (c.get(k) or "").lower()
+                                       for k in ("from_number", "to_number", "summary"))]
+        for c in hits:
+            c.pop("summary", None)
+        total, rows = len(hits), hits[skip:skip + size]
+    else:
+        total = db.count("calls", **eq)
+        rows = db.find("calls", order="-started_at", offset=skip, limit=size, fields=LIST_FIELDS, **eq)
+    an = db.names("agents", [c.get("agent_id") for c in rows])
+    for c in rows:
+        _list_row(c)["agent_name"] = an.get(c.get("agent_id"))
     return {"total": total, "items": rows}
+
+
+EXPORT_COLS = ["id", "started_at", "agent", "agent_version", "direction", "provider", "from_number", "to_number",
+               "status", "ended_reason", "duration_sec", "sentiment", "outcome", "call_successful", "in_voicemail",
+               "summary", "analysis_json", "variables_json", "cost_ai_usd", "cost_telephony_usd", "cost_usd"]
 
 
 @router.get("/export")
 def export(u=Depends(current_user)):
-    rows = db.query("""SELECT c.id, c.started_at, a.name AS agent, c.agent_version, c.direction, c.provider,
-                       c.from_number, c.to_number, c.status, c.ended_reason, c.duration_sec, c.sentiment, c.outcome,
-                       c.call_successful, c.in_voicemail, c.summary, c.analysis_json, c.variables_json,
-                       c.cost_ai_usd, c.cost_telephony_usd, c.cost_usd
-                       FROM calls c LEFT JOIN agents a ON a.id = c.agent_id WHERE c.tenant_id = ?
-                       ORDER BY c.started_at DESC""", u["tenant_id"])
+    calls = db.find("calls", tenant_id=u["tenant_id"], order="-started_at",
+                    fields=[c for c in EXPORT_COLS if c not in ("id", "agent")] + ["agent_id"])
+    an = db.names("agents", [c.get("agent_id") for c in calls])
+    rows = [{k: (an.get(c.get("agent_id")) if k == "agent" else c.get(k)) for k in EXPORT_COLS} for c in calls]
     buf = io.StringIO()
     if rows:
         custom = sorted({k for r in rows for k in (jload(r.get("analysis_json"), {}).get("custom") or {})})
@@ -82,8 +89,7 @@ def export(u=Depends(current_user)):
 
 
 def _detail(c: dict) -> dict:
-    c["transcript"] = db.query("SELECT role, text, offset_ms FROM call_transcripts WHERE call_id = ? "
-                               "ORDER BY offset_ms", c["id"])
+    c["transcript"] = db.transcript(c["id"])
     c["analysis"] = jload(c.pop("analysis_json", None), {})
     c["variables"] = jload(c.pop("variables_json", None), {})
     c["metadata"] = jload(c.pop("metadata_json", None), {})
@@ -94,19 +100,21 @@ def _detail(c: dict) -> dict:
 
 @router.get("/{call_id}")
 def get_call(call_id: str, u=Depends(current_user)):
-    c = db.one("SELECT c.*, a.name AS agent_name FROM calls c LEFT JOIN agents a ON a.id = c.agent_id "
-               "WHERE c.id = ? AND c.tenant_id = ?", call_id, u["tenant_id"])
+    c = db.get("calls", call_id, u["tenant_id"])
     if not c:
         raise HTTPException(404, "Call not found")
+    c["agent_name"] = (db.get("agents", c.get("agent_id")) or {}).get("name")
     return _detail(c)
 
 
 @router.get("/{call_id}/recording-url")
 def recording_url(call_id: str, u=Depends(current_user)):
     """Short-lived link the <audio> player can use directly (no auth header needed, supports seeking)."""
-    c = db.one("SELECT recording_path FROM calls WHERE id = ? AND tenant_id = ?", call_id, u["tenant_id"])
+    c = db.get("calls", call_id, u["tenant_id"])
     if not c or not c.get("recording_path"):
         raise HTTPException(404, "No recording for this call")
+    if not storage.exists(c["recording_path"]):
+        raise HTTPException(404, "The recording file is missing from storage")
     url = storage.signed_url(c["recording_path"])
     if url:
         return {"url": url}
@@ -134,10 +142,11 @@ async def outbound(b: OutboundIn, u=Depends(member)):
     to = "+" + "".join(ch for ch in b.to if ch.isdigit())
     if len(to) < 8:
         raise HTTPException(400, "Enter the number in international format, e.g. +9198XXXXXXXX")
-    call = {"id": db.new_id(), "tenant_id": u["tenant_id"], "agent_id": agent["id"], "phone_number_id": num["id"],
+    call = {"tenant_id": u["tenant_id"], "agent_id": agent["id"], "phone_number_id": num["id"],
             "provider": num["provider"], "direction": "outbound", "from_number": num["number"],
             "to_number": to, "status": "dialing", "started_at": db.now(), "agent_version": agent.get("version"),
             "variables_json": json.dumps(clean_vars(b.variables)), "metadata_json": json.dumps(b.metadata or {})}
+    call["id"] = db.make_id("calls", call)
     hot.insert_call_bg(call)
     await bus.live_add(u["tenant_id"], call["id"], {"direction": "outbound", "to": to, "from": num["number"],
                                                      "agent": agent.get("name"), "status": "dialing",
@@ -152,7 +161,7 @@ async def outbound(b: OutboundIn, u=Depends(member)):
         await bus.live_remove(u["tenant_id"], call["id"])
         raise HTTPException(400, f"Could not place call: {e}")
     log.info("[%s] outbound to %s: our checks %.2fs, %s accepted the call after %.2fs",
-             call["id"][:8], to, t1 - t0, num["provider"], time.time() - t1)
+             call["id"], to, t1 - t0, num["provider"], time.time() - t1)
     if sid:
         call["provider_call_id"] = sid
         hot.db_update_bg(call["id"], {"provider_call_id": sid})
@@ -162,7 +171,7 @@ async def outbound(b: OutboundIn, u=Depends(member)):
 
 @router.post("/{call_id}/analyze")
 async def rerun_analysis(call_id: str, u=Depends(member)):
-    c = await asyncio.to_thread(db.one, "SELECT * FROM calls WHERE id = ? AND tenant_id = ?", call_id, u["tenant_id"])
+    c = await asyncio.to_thread(db.get, "calls", call_id, u["tenant_id"])
     if not c:
         raise HTTPException(404)
     await postcall.analyse_call(c, in_voicemail=bool(c.get("in_voicemail")))
@@ -172,8 +181,7 @@ async def rerun_analysis(call_id: str, u=Depends(member)):
 @router.post("/{call_id}/end")
 async def end_call(call_id: str, u=Depends(member)):
     """End a live call from the dashboard (works on any replica)."""
-    c = await asyncio.to_thread(db.one, "SELECT id, tenant_id FROM calls WHERE id = ? AND tenant_id = ?", call_id,
-                                u["tenant_id"])
+    c = await asyncio.to_thread(db.get, "calls", call_id, u["tenant_id"])
     if not c:
         raise HTTPException(404)
     await bus.control(call_id, "end")
@@ -183,19 +191,20 @@ async def end_call(call_id: str, u=Depends(member)):
 
 @router.delete("/{call_id}")
 def delete_call(call_id: str, u=Depends(member)):
-    c = db.one("SELECT recording_path FROM calls WHERE id = ? AND tenant_id = ?", call_id, u["tenant_id"])
+    c = db.get("calls", call_id, u["tenant_id"])
     if not c:
         return {"ok": True}
     if c.get("recording_path"):
         storage.delete(c["recording_path"])
-    db.execute("DELETE FROM call_transcripts WHERE call_id = ?", call_id)
-    db.execute("UPDATE campaign_contacts SET call_id = NULL WHERE call_id = ?", call_id)
-    db.execute("DELETE FROM calls WHERE id = ? AND tenant_id = ?", call_id, u["tenant_id"])
+    db.delete_where("call_transcripts", call_id=call_id)
+    db.update_where("campaign_contacts", {"call_id": None}, call_id=call_id)
+    db.delete("calls", call_id, u["tenant_id"])
     db.audit(u["tenant_id"], u["id"], "call.delete", call_id)
     return {"ok": True}
 
 
-# Served at /recordings/{id} (outside /api) for local storage; Blob storage uses SAS links instead.
+# Served at /recordings/{id} (outside /api): local files in development; with Firebase Storage it redirects to a
+# signed URL, or streams the file when the credentials cannot sign.
 files_router = APIRouter(tags=["calls"])
 
 
@@ -203,11 +212,20 @@ files_router = APIRouter(tags=["calls"])
 def recording_file(call_id: str, exp: int, sig: str):
     if exp < time.time() or not check_sig(f"{call_id}:{exp}", sig):
         raise HTTPException(403, "Link expired")
-    c = db.one("SELECT recording_path FROM calls WHERE id = ?", call_id)
+    c = db.get("calls", call_id)
     if not c or not c.get("recording_path"):
         raise HTTPException(404)
-    path = storage.local_path(c["recording_path"])
+    key = c["recording_path"]
+    media = "audio/mpeg" if key.endswith(".mp3") else "audio/wav"
+    path = storage.local_path(key)
     if path:
-        return FileResponse(path, media_type="audio/mpeg" if path.endswith(".mp3") else "audio/wav")
-    url = storage.signed_url(c["recording_path"])
-    return RedirectResponse(url) if url else Response(status_code=404)
+        return FileResponse(path, media_type=media)
+    if not storage.using_cloud():
+        raise HTTPException(404, "The recording file is missing")
+    url = storage.signed_url(key)
+    if url:
+        return RedirectResponse(url)
+    try:                                   # credentials cannot sign URLs: stream the file through the API
+        return Response(storage.get_bytes(key), media_type=media)
+    except Exception:
+        raise HTTPException(404, "The recording file is missing from storage")

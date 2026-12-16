@@ -81,11 +81,12 @@ async def _match_number(provider: str, to: str):
 
 
 async def _new_inbound(provider: str, num: dict, agent: dict, frm: str, pid: str | None) -> dict:
-    call = {"id": db.new_id(), "tenant_id": num["tenant_id"], "agent_id": num["agent_id"],
+    call = {"tenant_id": num["tenant_id"], "agent_id": num["agent_id"],
             "phone_number_id": num["id"], "provider": provider, "direction": "inbound",
             "from_number": frm, "to_number": num["number"], "status": "in-progress",
             "provider_call_id": pid, "started_at": db.now(), "answered_at": db.now(),
             "agent_version": agent.get("version")}
+    call["id"] = db.make_id("calls", call)
     hot.insert_call_bg(call)
     await bus.live_add(num["tenant_id"], call["id"], {"direction": "inbound", "from": frm, "to": num["number"],
                                                        "agent": agent.get("name"), "status": "in-progress",
@@ -150,7 +151,7 @@ async def answer(provider: str, req: Request):
         call = await _new_inbound(provider, num, agent, p.get("From", ""), p.get("CallUUID") or p.get("CallSid"))
         call_id = call["id"]
     voicelive.start_prep(call_id, agent, provider, call)     # open Voice Live now, while the provider connects
-    log.info("[%s] answer webhook ready in %.2fs", call_id[:8], time.time() - t0)
+    log.info("[%s] answer webhook ready in %.2fs", call_id, time.time() - t0)
     return _stream_xml(provider, call_id)
 
 
@@ -165,7 +166,7 @@ async def status(provider: str, req: Request):
         _require_sig(p)
     else:
         pid = p.get("CallUUID") or p.get("CallSid") or p.get("call_uuid")
-        row = pid and await asyncio.to_thread(db.one, "SELECT id, tenant_id FROM calls WHERE provider_call_id = ?", pid)
+        row = pid and await asyncio.to_thread(db.first, "calls", provider_call_id=pid)
         if not row:
             return {"ok": True}
         if not await _tenant_key_ok(row["tenant_id"], p.get("k")):
@@ -195,7 +196,7 @@ async def amd(provider: str, req: Request):
     call_id = _require_sig(p)
     machine = (p.get("AnsweredBy") or "").lower() in MACHINE if provider == "twilio" else \
         str(p.get("Machine") or "").lower() == "true"
-    log.info("[%s] answering-machine detection (%s): %s", call_id[:8], provider, p.get("AnsweredBy") or p.get("Machine"))
+    log.info("[%s] answering-machine detection (%s): %s", call_id, provider, p.get("AnsweredBy") or p.get("Machine"))
     if machine:
         await bus.control(call_id, "voicemail", source=f"{provider} detection")
     return {"ok": True}
@@ -271,7 +272,7 @@ async def acs_incoming(req: Request):
             call["provider_call_id"] = conn_id
             hot.db_update_bg(call["id"], {"provider_call_id": conn_id})
         except Exception as e:
-            log.exception("[%s] ACS answer failed", call["id"][:8])
+            log.exception("[%s] ACS answer failed", call["id"])
             hot.db_update_bg(call["id"], {"status": "failed", "error": str(e)[:500], "ended_at": db.now(),
                                           "ended_reason": "error"})
             await bus.live_remove(num["tenant_id"], call["id"])
@@ -287,7 +288,7 @@ async def acs_events(req: Request):
         etype = (ev.get("type") or ev.get("eventType") or "").replace("Microsoft.Communication.", "")
         data = ev.get("data") or {}
         info = data.get("resultInformation") or {}
-        log.info("[%s] ACS %s %s", call_id[:8], etype, info.get("message", "")[:120])
+        log.info("[%s] ACS %s %s", call_id, etype, info.get("message", "")[:120])
         if etype == "CallConnected":
             await bus.kv_set(f"acs_connected:{call_id}", "1", 4 * 3600)
             call = await hot.get_call(call_id)
@@ -323,10 +324,10 @@ async def acs_events(req: Request):
 async def _media(ws: WebSocket, provider: str, call_id: str, sig: str | None):
     await ws.accept()
     if provider not in ("vobiz", "twilio", "acs") or not check_sig(call_id, sig):
-        log.warning("[%s] media websocket rejected (bad signature)", call_id[:8])
+        log.warning("[%s] media websocket rejected (bad signature)", call_id)
         await ws.close(code=4403)
         return
-    log.info("[%s] media websocket accepted (%s)", call_id[:8], provider)
+    log.info("[%s] media websocket accepted (%s)", call_id, provider)
     call = await hot.get_call(call_id)
     agent = call and await hot.get_agent(call["agent_id"])
     if not call or not agent:
@@ -357,9 +358,10 @@ async def test_call(ws: WebSocket, agent_id: str, token: str = "", draft: int = 
         variables = clean_vars(json.loads(vars)) if vars else {}
     except Exception:
         variables = {}
-    call = {"id": db.new_id(), "tenant_id": user["tenant_id"], "agent_id": agent_id, "provider": "web",
+    call = {"tenant_id": user["tenant_id"], "agent_id": agent_id, "provider": "web",
             "direction": "test", "from_number": "Browser", "to_number": agent["name"], "status": "in-progress",
             "started_at": db.now(), "variables_json": json.dumps(variables), "agent_version": agent.get("version")}
+    call["id"] = db.make_id("calls", call)
     hot.insert_call_bg(call)
     await bus.live_add(user["tenant_id"], call["id"], {"direction": "test", "from": "Browser", "to": agent["name"],
                                                         "agent": agent["name"], "status": "in-progress",

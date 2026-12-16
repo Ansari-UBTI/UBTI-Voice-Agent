@@ -12,7 +12,7 @@ function Recording({ callId }: { callId: string }) {
     api(`/api/calls/${callId}/recording-url`).then((r) => setUrl(r.url.startsWith("/") ? API_BASE + r.url : r.url)).catch((e) => setErr(e.message));
   }, [callId]);
   if (err) return <div className="small muted">{err}</div>;
-  return url ? <div className="stack" style={{ gap: 4 }}><audio controls preload="metadata" src={url} /><span className="small faint">Left channel: caller · Right channel: agent</span></div> : <div className="small muted">Loading recording...</div>;
+  return url ? <div className="stack" style={{ gap: 4 }}><audio controls preload="metadata" src={url} onError={() => setErr("The recording could not be played - the file is missing or the link expired. Reopen the call to retry.")} /><span className="small faint">Left channel: caller · Right channel: agent</span></div> : <div className="small muted">Loading recording...</div>;
 }
 
 const show = (v: any) => (v === null || v === undefined || v === "" ? "-" : typeof v === "boolean" ? (v ? "Yes" : "No") : String(v));

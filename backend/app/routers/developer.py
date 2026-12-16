@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from .. import db
-from ..security import admin, current_user, hash_password, sha
+from ..security import admin, current_user, forget_user, hash_password, sha
 from ..services import netguard, postcall
 
 router = APIRouter(prefix="/api", tags=["developer & settings"])
@@ -51,8 +51,8 @@ class ProfileIn(BaseModel):
 
 @router.get("/keys")
 def keys(u=Depends(admin)):
-    return db.query("SELECT id, name, key_prefix, created_at, last_used_at FROM api_keys "
-                    "WHERE tenant_id = ? AND revoked = 0 ORDER BY created_at DESC", u["tenant_id"])
+    return db.find("api_keys", tenant_id=u["tenant_id"], revoked=False, order="-created_at",
+                   fields=["name", "key_prefix", "created_at", "last_used_at"])
 
 
 @router.post("/keys")
@@ -66,13 +66,13 @@ def create_key(b: KeyIn, u=Depends(admin)):
 
 @router.delete("/keys/{kid}")
 def revoke_key(kid: str, u=Depends(admin)):
-    db.execute("UPDATE api_keys SET revoked = 1 WHERE id = ? AND tenant_id = ?", kid, u["tenant_id"])
+    db.update("api_keys", kid, {"revoked": True}, u["tenant_id"])
     return {"ok": True}
 
 
 @router.get("/webhooks")
 def hooks(u=Depends(admin)):
-    return db.query("SELECT * FROM webhooks WHERE tenant_id = ? ORDER BY created_at DESC", u["tenant_id"])
+    return db.find("webhooks", tenant_id=u["tenant_id"], order="-created_at")
 
 
 def _events(s: str) -> str:
@@ -101,7 +101,7 @@ def update_hook(hid: str, b: HookIn, u=Depends(admin)):
 
 @router.post("/webhooks/{hid}/test")
 async def test_hook(hid: str, u=Depends(admin)):
-    h = await asyncio.to_thread(db.one, "SELECT * FROM webhooks WHERE id = ? AND tenant_id = ?", hid, u["tenant_id"])
+    h = await asyncio.to_thread(db.get, "webhooks", hid, u["tenant_id"])
     if not h:
         raise HTTPException(404)
     status = await postcall.deliver(h, "test", {"message": "Hello from UBTI Voice Agent"})
@@ -112,13 +112,13 @@ async def test_hook(hid: str, u=Depends(admin)):
 
 @router.delete("/webhooks/{hid}")
 def del_hook(hid: str, u=Depends(admin)):
-    db.execute("DELETE FROM webhooks WHERE id = ? AND tenant_id = ?", hid, u["tenant_id"])
+    db.delete("webhooks", hid, u["tenant_id"])
     return {"ok": True}
 
 
 @router.get("/settings/org")
 def org(u=Depends(current_user)):
-    t = db.one("SELECT * FROM tenants WHERE id = ?", u["tenant_id"])
+    t = db.get("tenants", u["tenant_id"]) or {}
     t.pop("webhook_key", None)
     return t
 
@@ -132,6 +132,7 @@ def update_org(b: OrgIn, u=Depends(admin)):
         except Exception:
             raise HTTPException(400, "Unknown timezone - use a name like Asia/Kolkata or Asia/Dubai")
     db.update("tenants", u["tenant_id"], {k: v for k, v in b.model_dump().items() if v is not None})
+    forget_user()
     return org(u)
 
 
@@ -149,8 +150,8 @@ def update_privacy(b: PrivacyIn, u=Depends(admin)):
 
 @router.get("/settings/team")
 def team(u=Depends(current_user)):
-    return db.query("SELECT id, name, email, role, last_login_at, created_at FROM users WHERE tenant_id = ? "
-                    "AND is_active = 1 ORDER BY created_at", u["tenant_id"])
+    return db.find("users", tenant_id=u["tenant_id"], is_active=True, order="created_at",
+                   fields=["name", "email", "role", "last_login_at", "created_at"])
 
 
 @router.post("/settings/team")
@@ -158,7 +159,7 @@ def add_member(b: MemberIn, u=Depends(admin)):
     email = b.email.strip().lower()
     if "@" not in email or len(b.password) < 8:
         raise HTTPException(400, "Valid email and a password of 8+ characters needed")
-    if db.one("SELECT id FROM users WHERE email = ?", email):
+    if db.exists("users", email=email):
         raise HTTPException(400, "Email already exists")
     db.insert("users", {"tenant_id": u["tenant_id"], "email": email, "name": b.name,
                         "role": b.role if b.role in ("admin", "member", "viewer") else "member",
@@ -172,8 +173,10 @@ def add_member(b: MemberIn, u=Depends(admin)):
 def change_role(uid: str, b: RoleIn, u=Depends(admin)):
     if b.role not in ("admin", "member", "viewer") or uid == u["id"]:
         raise HTTPException(400, "Invalid role change")
-    db.execute("UPDATE users SET role = ? WHERE id = ? AND tenant_id = ? AND role <> 'owner'", b.role, uid,
-               u["tenant_id"])
+    m = db.get("users", uid, u["tenant_id"])
+    if m and m.get("role") != "owner":
+        db.update("users", uid, {"role": b.role})
+        forget_user(uid)
     db.audit(u["tenant_id"], u["id"], "team.role", f"{uid} -> {b.role}")
     return {"ok": True}
 
@@ -182,7 +185,10 @@ def change_role(uid: str, b: RoleIn, u=Depends(admin)):
 def remove_member(uid: str, u=Depends(admin)):
     if uid == u["id"]:
         raise HTTPException(403)
-    db.execute("UPDATE users SET is_active = 0 WHERE id = ? AND tenant_id = ? AND role <> 'owner'", uid, u["tenant_id"])
+    m = db.get("users", uid, u["tenant_id"])
+    if m and m.get("role") != "owner":
+        db.update("users", uid, {"is_active": False})
+        forget_user(uid)
     return {"ok": True}
 
 
@@ -196,11 +202,13 @@ def profile(b: ProfileIn, u=Depends(current_user)):
             raise HTTPException(400, "Password must be at least 8 characters")
         data["password_hash"] = hash_password(b.password)
     db.update("users", u["id"], data)
+    forget_user(u["id"])
     return {"ok": True}
 
 
 @router.get("/settings/audit")
 def audit(u=Depends(admin)):
-    return db.query("""SELECT TOP 200 l.action, l.detail, l.created_at, us.name AS user_name FROM audit_logs l
-                       LEFT JOIN users us ON us.id = l.user_id WHERE l.tenant_id = ? ORDER BY l.created_at DESC""",
-                    u["tenant_id"])
+    rows = db.find("audit_logs", tenant_id=u["tenant_id"], order="-created_at", limit=200)
+    who = db.names("users", [r.get("user_id") for r in rows])
+    return [{"action": r.get("action"), "detail": r.get("detail"), "created_at": r.get("created_at"),
+             "user_name": who.get(r.get("user_id"))} for r in rows]

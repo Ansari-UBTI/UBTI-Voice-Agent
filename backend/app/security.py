@@ -36,9 +36,40 @@ def create_token(user: dict) -> str:
     return jwt.encode(payload, settings.JWT_SECRET, algorithm="HS256")
 
 
-USER_SQL = ("SELECT u.id, u.tenant_id, u.email, u.name, u.role, u.is_superadmin, u.created_at, "
-            "t.name AS tenant_name, t.status AS tenant_status, t.[plan], t.country "
-            "FROM users u JOIN tenants t ON t.id = u.tenant_id ")
+USER_FIELDS = ("id", "tenant_id", "email", "name", "role", "is_superadmin", "created_at")
+_users: dict = {}           # user id -> (time, profile): a few seconds of caching saves 2 reads per API request
+USER_TTL = 10
+
+
+def user_profile(u: dict | None) -> dict | None:
+    """A user row joined with its tenant, as the API and the dashboard expect it."""
+    if not u:
+        return None
+    t = db.get("tenants", u.get("tenant_id")) or {}
+    out = {k: u.get(k) for k in USER_FIELDS}
+    out.update(tenant_name=t.get("name"), tenant_status=t.get("status"), plan=t.get("plan"), country=t.get("country"))
+    return out
+
+
+def load_user(user_id: str, active_only: bool = True, fresh: bool = False) -> dict | None:
+    hit = _users.get(user_id)
+    if hit and not fresh and time.time() - hit[0] < USER_TTL:
+        return hit[1]
+    u = db.get("users", user_id)
+    if not u or (active_only and not u.get("is_active")):
+        _users.pop(user_id, None)
+        return None
+    prof = user_profile(u)
+    _users[user_id] = (time.time(), prof)
+    return prof
+
+
+def forget_user(user_id: str | None = None):
+    """Call after a user or tenant changes (role, deactivation, suspension)."""
+    if user_id:
+        _users.pop(user_id, None)
+    else:
+        _users.clear()
 
 
 def user_from_token(token: str) -> dict | None:
@@ -46,7 +77,7 @@ def user_from_token(token: str) -> dict | None:
         p = jwt.decode(token, settings.JWT_SECRET, algorithms=["HS256"])
     except Exception:
         return None
-    return db.one(USER_SQL + "WHERE u.id = ? AND u.is_active = 1", p["sub"])
+    return load_user(p["sub"])
 
 
 def sha(s: str) -> str:
@@ -56,10 +87,10 @@ def sha(s: str) -> str:
 def current_user(authorization: str | None = Header(None), x_api_key: str | None = Header(None)) -> dict:
     user = None
     if x_api_key:
-        k = db.one("SELECT * FROM api_keys WHERE key_hash = ? AND revoked = 0", sha(x_api_key))
+        k = db.first("api_keys", key_hash=sha(x_api_key), revoked=False)
         if k:
-            user = db.one(USER_SQL + "WHERE u.tenant_id = ? AND u.role = 'owner'", k["tenant_id"])
-            db.execute("UPDATE api_keys SET last_used_at = ? WHERE id = ?", db.now(), k["id"])
+            user = user_profile(db.first("users", tenant_id=k["tenant_id"], role="owner"))
+            db.update("api_keys", k["id"], {"last_used_at": db.now()})
     elif authorization and authorization.lower().startswith("bearer "):
         user = user_from_token(authorization[7:])
     if not user:
@@ -140,11 +171,11 @@ def platform_key() -> str:
 
 
 def tenant_key(tenant_id: str) -> str:
-    t = db.one("SELECT webhook_key FROM tenants WHERE id = ?", tenant_id)
+    t = db.get("tenants", tenant_id)
     if t and t.get("webhook_key"):
         return t["webhook_key"]
     k = secrets.token_urlsafe(18)
-    db.execute("UPDATE tenants SET webhook_key = ? WHERE id = ?", k, tenant_id)
+    db.update("tenants", tenant_id, {"webhook_key": k})
     return k
 
 

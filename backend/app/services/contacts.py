@@ -153,6 +153,11 @@ def _result(r: dict) -> str:
 def _local(dt, tz: str | None) -> str:
     if not dt:
         return ""
+    if isinstance(dt, str):          # rows carry timestamps as ISO strings ("2026-01-31T10:00:00Z")
+        try:
+            dt = datetime.datetime.fromisoformat(dt.replace("Z", "+00:00")).replace(tzinfo=None)
+        except ValueError:
+            return dt
     try:
         from zoneinfo import ZoneInfo
         dt = dt.replace(tzinfo=datetime.timezone.utc).astimezone(ZoneInfo(tz or "Asia/Kolkata"))
