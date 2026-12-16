@@ -112,7 +112,7 @@ Prereqs: Python 3.12, Node 20+, ffmpeg (optional, MP3 recordings), a tunnel (ngr
 cd backend
 python -m venv .venv && source .venv/bin/activate      # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
-# backend/.env: JWT_SECRET, FIREBASE_CREDENTIALS=<path to the service-account .json>, FIREBASE_STORAGE_BUCKET,
+# backend/.env: JWT_SECRET, FIREBASE_PROJECT_ID / FIREBASE_CLIENT_EMAIL / FIREBASE_PRIVATE_KEY, FIREBASE_STORAGE_BUCKET,
 #               Voice Live, Azure OpenAI, PUBLIC_BASE_URL (tunnel URL)
 uvicorn app.main:app --reload --port 8000
 
@@ -129,7 +129,9 @@ sleeps after 15 minutes and the first call after that fails while it wakes up). 
 
 | Variable | Value |
 |---|---|
-| `FIREBASE_CREDENTIALS` | the whole service-account JSON (paste it as the value) |
+| `FIREBASE_PROJECT_ID` | `project_id` from the service-account key file, e.g. `ubti-voice-agent` |
+| `FIREBASE_CLIENT_EMAIL` | `client_email` from the key file |
+| `FIREBASE_PRIVATE_KEY` | `private_key` from the key file, from `-----BEGIN PRIVATE KEY-----` to `-----END PRIVATE KEY-----\n` (the `\n` escapes may stay) |
 | `FIREBASE_STORAGE_BUCKET` | `my-project.firebasestorage.app` |
 | `PUBLIC_BASE_URL`, `FRONTEND_ORIGIN` | `https://<service>.onrender.com` (or your domain) |
 | `JWT_SECRET`, `ADMIN_EMAIL`, `ADMIN_PASSWORD` | as before |

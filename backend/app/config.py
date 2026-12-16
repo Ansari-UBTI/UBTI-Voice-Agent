@@ -40,9 +40,13 @@ class Settings:
     AUTO_MIGRATE = flag("AUTO_MIGRATE", True)
 
     # ---- database: Google Cloud Firestore (Native mode) in the Firebase project ----
-    # FIREBASE_CREDENTIALS: service-account JSON (raw, base64 or a file path). Unset = Application Default Credentials.
+    # Service account (Firebase console > Project settings > Service accounts > Generate new private key):
+    # the key file's "project_id", "client_email" and "private_key" (see firebase.py).
+    FIREBASE_PROJECT_ID = env("FIREBASE_PROJECT_ID")
+    FIREBASE_CLIENT_EMAIL = env("FIREBASE_CLIENT_EMAIL")
+    FIREBASE_PRIVATE_KEY = env("FIREBASE_PRIVATE_KEY")
+    # Alternative to the three above: the whole key JSON (raw, base64 or a file path).
     FIREBASE_CREDENTIALS = env("FIREBASE_CREDENTIALS")
-    FIREBASE_PROJECT_ID = env("FIREBASE_PROJECT_ID")          # defaults to the project in the credentials
     FIRESTORE_DATABASE = env("FIRESTORE_DATABASE", "(default)")
 
     # ---- Redis (optional - needed only when you run more than one replica) ----
